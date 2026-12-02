@@ -1,7 +1,7 @@
 //! virtio-blk block device driver (MMIO transport).
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 // From virtio spec 4.2.2
@@ -48,6 +48,22 @@ const VRING_DESC_F_WRITE: u16 = 2; // device writes to this buffer
 
 /// Set to `true` only after `virtio_blk_init` completes successfully.
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static CAPACITY_SECTORS: AtomicU64 = AtomicU64::new(0);
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+static FLUSH_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Capacity advertised by the initialized device, in 512-byte sectors.
+pub fn sector_count() -> u64 {
+    if is_present() {
+        CAPACITY_SECTORS.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+pub fn is_read_only() -> bool {
+    READ_ONLY.load(Ordering::Acquire)
+}
 
 /// Returns `true` if `virtio_blk_init` has completed successfully.
 #[inline]
@@ -144,6 +160,8 @@ static mut LAST_USED_IDX: u16 = 0;
 /// Sets `INITIALIZED` to `true` on success; is_present() returns false
 /// for any early-return failure path.
 pub fn virtio_blk_init(mmio_pa: usize) {
+    let _guard = LOCK.lock();
+    INITIALIZED.store(false, Ordering::Release);
     unsafe {
         MMIO_BASE = mmio_pa;
 
@@ -162,14 +180,22 @@ pub fn virtio_blk_init(mmio_pa: usize) {
         mmio_w32(MMIO_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         mmio_w32(MMIO_DEVICE_FEAT_SEL, 0);
 
-        let _dev_feats_lo = mmio_r32(MMIO_DEVICE_FEAT);
+        let dev_feats_lo = mmio_r32(MMIO_DEVICE_FEAT);
         mmio_w32(MMIO_DEVICE_FEAT_SEL, 1);
-        let _dev_feats_hi = mmio_r32(MMIO_DEVICE_FEAT);
+        let dev_feats_hi = mmio_r32(MMIO_DEVICE_FEAT);
+        // Modern VirtIO requires VIRTIO_F_VERSION_1 (bit 32).
+        if dev_feats_hi & 1 == 0 {
+            mmio_w32(MMIO_STATUS, STATUS_FAILED);
+            return;
+        }
+        let negotiated_lo = dev_feats_lo & ((1 << 5) | (1 << 9));
+        READ_ONLY.store(dev_feats_lo & (1 << 5) != 0, Ordering::Release);
+        FLUSH_SUPPORTED.store(dev_feats_lo & (1 << 9) != 0, Ordering::Release);
 
         mmio_w32(MMIO_DRIVER_FEAT_SEL, 0);
-        mmio_w32(MMIO_DRIVER_FEAT, 0);
+        mmio_w32(MMIO_DRIVER_FEAT, negotiated_lo);
         mmio_w32(MMIO_DRIVER_FEAT_SEL, 1);
-        mmio_w32(MMIO_DRIVER_FEAT, 0);
+        mmio_w32(MMIO_DRIVER_FEAT, 1);
 
         mmio_w32(
             MMIO_STATUS,
@@ -198,6 +224,21 @@ pub fn virtio_blk_init(mmio_pa: usize) {
         mmio_w32(MMIO_DEVICE_DESC_LO, (used_pa & 0xFFFF_FFFF) as u32);
         mmio_w32(MMIO_DEVICE_DESC_HI, (used_pa >> 32) as u32);
         mmio_w32(MMIO_QUEUE_READY, 1);
+
+        // Configuration-generation guards against a torn capacity read.
+        let capacity = loop {
+            let generation = mmio_r32(0x0fc);
+            let lo = mmio_r32(0x100) as u64;
+            let hi = mmio_r32(0x104) as u64;
+            if generation == mmio_r32(0x0fc) {
+                break lo | (hi << 32);
+            }
+        };
+        if capacity == 0 {
+            mmio_w32(MMIO_STATUS, STATUS_FAILED);
+            return;
+        }
+        CAPACITY_SECTORS.store(capacity, Ordering::Release);
 
         // 6. Driver OK.
         mmio_w32(
@@ -228,6 +269,14 @@ pub fn flush_cache() -> bool {
     // virtio-blk uses VIRTIO_BLK_T_FLUSH (value 4) for cache flush
     const VIRTIO_BLK_T_FLUSH: u32 = 4;
 
+    if !is_present() {
+        return false;
+    }
+    // A device without the FLUSH feature has no host writeback cache that
+    // this interface can flush; successful writes already complete its I/O.
+    if !FLUSH_SUPPORTED.load(Ordering::Acquire) {
+        return true;
+    }
     let _guard = LOCK.lock();
     unsafe {
         REQ_HDR.write(BlkReqHeader {
@@ -283,6 +332,9 @@ pub fn flush_cache() -> bool {
 }
 
 fn do_request(req_type: u32, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> bool {
+    if !is_present() || lba >= sector_count() || (req_type == VIRTIO_BLK_T_OUT && is_read_only()) {
+        return false;
+    }
     let _guard = LOCK.lock();
     unsafe {
         REQ_HDR.write(BlkReqHeader {

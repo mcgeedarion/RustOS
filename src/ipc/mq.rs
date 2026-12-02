@@ -65,8 +65,9 @@ pub struct MqAttr {
     pub mq_maxmsg: i64,
     pub mq_msgsize: i64,
     pub mq_curmsgs: i64,
-    _pad: [u8; 16],
+    _pad: [u8; 32],
 }
+const _: () = assert!(core::mem::size_of::<MqAttr>() == 64);
 
 #[derive(Eq, PartialEq)]
 struct PriMsg {
@@ -169,7 +170,7 @@ pub fn mq_open(name: &str, oflag: i32, _mode: u32, attr: Option<MqAttr>) -> Resu
         mq_maxmsg: MQ_MAXMSG as i64,
         mq_msgsize: MQ_MSGSIZE as i64,
         mq_curmsgs: 0,
-        _pad: [0; 16],
+        _pad: [0; 32],
     });
     if a.mq_maxmsg <= 0 || a.mq_msgsize <= 0 {
         return Err(-22);

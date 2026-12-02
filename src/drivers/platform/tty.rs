@@ -129,7 +129,7 @@ fn send_signal_to_pgrp(pgid: usize, sig: i32) {
         procs
             .iter()
             .filter(|owner| {
-                let p = owner.lock();
+                let p = owner.inner.lock();
                 p.pgid == pgid && p.pid == p.tgid
             })
             .map(|p| p.tgid)

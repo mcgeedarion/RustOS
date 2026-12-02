@@ -6,7 +6,6 @@
 
 extern crate alloc;
 
-#[cfg(feature = "input_events")]
 use alloc::sync::Arc;
 use alloc::{
     collections::BTreeMap,
@@ -736,7 +735,9 @@ impl Scheme for DevFs {
     fn close(&self, fid: SchemeFileId) -> Result<(), SchemeError> {
         match DEV_SCHEME_FDS.lock().remove(&fid.0) {
             #[cfg(feature = "input_events")]
-            Some(DevSchemeKind::InputEvent { ops, .. }) => { ops.close(); },
+            Some(DevSchemeKind::InputEvent { ops, .. }) => {
+                ops.close();
+            },
             Some(_) => {},
             None => return Err(SchemeError::NotFound),
         }

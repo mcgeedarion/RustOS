@@ -13,6 +13,7 @@
 
 extern crate alloc;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::net::ip;
 use crate::net::socket::demux_udp;
@@ -43,13 +44,15 @@ static PORT_REGISTRY: Mutex<[PortEntry; REGISTRY_SIZE]> = Mutex::new(
 
 /// Register a user-space socket slot against a UDP port.
 pub fn register_port(port: u16, sock_idx: usize) {
+    let _ = try_register_port(port, sock_idx);
+}
+
+pub fn try_register_port(port: u16, sock_idx: usize) -> bool {
     let mut reg = PORT_REGISTRY.lock();
 
     for e in reg.iter_mut() {
         if e.valid && e.port == port {
-            e.sock_idx = sock_idx;
-            e.ephemeral = false;
-            return;
+            return !e.ephemeral && e.sock_idx == sock_idx;
         }
     }
 
@@ -60,7 +63,9 @@ pub fn register_port(port: u16, sock_idx: usize) {
             valid: true,
             ephemeral: false,
         };
+        return true;
     }
+    false
 }
 
 /// Unregister a user-space socket port.
@@ -162,6 +167,9 @@ fn udp_checksum(src_ip: u32, dst_ip: u32, payload_and_hdr: &[u8]) -> u16 {
 /// Send a UDP datagram.
 /// `src_port` is the local source port.
 pub fn send(src_port: u16, dst_ip: u32, dst_port: u16, data: &[u8]) {
+    if data.len() > 65_507 {
+        return;
+    }
     let total_len = (UDP_HDR_LEN + data.len()) as u16;
     let mut pkt = vec![0u8; UDP_HDR_LEN + data.len()];
 
@@ -196,9 +204,88 @@ pub fn receive(src_ip: u32, pkt: &[u8]) {
 
     let src_port = u16::from_be_bytes([pkt[0], pkt[1]]);
     let dst_port = u16::from_be_bytes([pkt[2], pkt[3]]);
-    let data = &pkt[UDP_HDR_LEN..];
-
+    let length = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    if length < UDP_HDR_LEN || length > pkt.len() {
+        return;
+    }
+    let data = &pkt[UDP_HDR_LEN..length];
+    if is_ephemeral(dst_port) {
+        if dst_port == 68 {
+            crate::net::dhcp::receive(src_ip, data);
+        } else if src_port == 53 {
+            crate::net::dns::receive(src_ip, data);
+        }
+        return;
+    }
     demux_udp(src_ip, src_port, dst_port, data);
+}
+
+pub(crate) fn checksum6(src: &[u8; 16], dst: &[u8; 16], next_header: u8, packet: &[u8]) -> u16 {
+    let mut sum = 0u64;
+    for bytes in [src.as_slice(), dst.as_slice()] {
+        for chunk in bytes.chunks_exact(2) {
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u64;
+        }
+    }
+    let length = packet.len() as u32;
+    sum += ((length >> 16) + (length & 0xffff) + next_header as u32) as u64;
+    for chunk in packet.chunks(2) {
+        sum += u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]) as u64;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Bounded unfragmented UDP/IPv6 transmit using the minimum IPv6 MTU.
+pub fn send6(src_port: u16, dst: &[u8; 16], dst_port: u16, data: &[u8]) -> Result<(), isize> {
+    if data.len() > 1232 {
+        return Err(-90);
+    }
+    let src = crate::net::ipv6::our_ip6();
+    if src == [0; 16] {
+        return Err(-99);
+    }
+    let mut packet = vec![0u8; 8 + data.len()];
+    packet[..2].copy_from_slice(&src_port.to_be_bytes());
+    packet[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    packet[4..6].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+    packet[8..].copy_from_slice(data);
+    let csum = checksum6(&src, dst, 17, &packet);
+    packet[6..8].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+    crate::net::ipv6::send6(dst, 17, &packet);
+    Ok(())
+}
+
+pub fn receive6(src: &[u8; 16], dst: &[u8; 16], packet: &[u8]) {
+    if packet.len() < 8 {
+        return;
+    }
+    let length = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    if length < 8
+        || length > packet.len()
+        || packet[6..8] == [0, 0]
+        || checksum6(src, dst, 17, &packet[..length]) != 0
+    {
+        return;
+    }
+    let src_port = u16::from_be_bytes([packet[0], packet[1]]);
+    let dst_port = u16::from_be_bytes([packet[2], packet[3]]);
+    crate::net::socket::udp::demux_udp6(src, src_port, dst_port, &packet[8..length]);
+}
+
+/// Kernel RPC adapter. `fd` is a backing socket, not a process-visible FD.
+pub fn udp_send_raw(fd: usize, bytes: &[u8], ip: u32, port: u16) -> isize {
+    crate::net::socket::udp::send_to(
+        fd,
+        bytes,
+        crate::net::socket::types::SockAddr::V4 { ip, port },
+    )
+}
+
+pub fn udp_recv_nonblock(fd: usize) -> Option<Vec<u8>> {
+    crate::net::socket::udp::recv_kernel(fd)
 }
 
 fn parse_ipv4(s: &str) -> Result<u32, scheme_api::SchemeError> {

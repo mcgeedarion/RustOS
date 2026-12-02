@@ -282,7 +282,7 @@ pub fn init_mounts() {
 
     // Read the first 64 KiB of the root block device for FS detection.
     // This covers all magic locations including Btrfs (at 0x10040).
-    let boot_sector = crate::block::read_blocks(0, 128); // 128 * 512 = 65536 bytes
+    let boot_sector = crate::block::read_blocks(0, 129); // include Btrfs magic at 0x10040
 
     // Auto-detect root filesystem type.
     let root_fstype = boot_sector
@@ -351,7 +351,7 @@ pub fn init_mounts() {
 pub fn sys_mount(source: &str, target: &str, fstype_s: &str, flags: u64, data: &str) -> isize {
     // "auto" delegates to the recognizer: read first 64 KiB of the source device.
     let fstype = if fstype_s == "auto" {
-        let boot_sector = crate::block::read_blocks(0, 128);
+        let boot_sector = crate::block::read_blocks(0, 129);
         boot_sector
             .as_deref()
             .and_then(|d| crate::fs::fs_recognizer::probe(d))

@@ -3,8 +3,13 @@
 //! Parses an ELF64 executable and maps its PT_LOAD segments into a new
 //! address space.  Called from `exec.rs`.
 
-use crate::mm::vma::{MappingFlags, VmaKind};
+use crate::arch::{
+    api::{PageFlags, Paging},
+    Arch,
+};
+use crate::mm::mmap::{Vma, VmaKind, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::proc::process::Process;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -107,8 +112,8 @@ pub fn load_elf64(proc: &mut Process, data: &[u8], load_base: u64) -> Result<Loa
     if data.len() < mem::size_of::<Elf64Ehdr>() {
         return Err(ElfError::TooSmall);
     }
-    // SAFETY: we just checked the length.
-    let ehdr: &Elf64Ehdr = unsafe { &*(data.as_ptr() as *const Elf64Ehdr) };
+    // A byte buffer need not meet the header's alignment.
+    let ehdr = unsafe { data.as_ptr().cast::<Elf64Ehdr>().read_unaligned() };
 
     if &ehdr.e_ident[0..4] != b"\x7fELF" {
         return Err(ElfError::BadMagic);
@@ -144,7 +149,7 @@ pub fn load_elf64(proc: &mut Process, data: &[u8], load_base: u64) -> Result<Loa
     let phnum = ehdr.e_phnum as usize;
     let phoff = ehdr.e_phoff as usize;
 
-    if phentsize < mem::size_of::<Elf64Phdr>() {
+    if phentsize < mem::size_of::<Elf64Phdr>() || phnum > 4096 {
         return Err(ElfError::BadPhdrTable);
     }
     let phdr_end = phoff
@@ -167,10 +172,10 @@ pub fn load_elf64(proc: &mut Process, data: &[u8], load_base: u64) -> Result<Loa
     for i in 0..phnum {
         let off = phoff + i * phentsize;
         // SAFETY: bounds checked above.
-        let phdr: &Elf64Phdr = unsafe { &*(data.as_ptr().add(off) as *const Elf64Phdr) };
+        let phdr = unsafe { data.as_ptr().add(off).cast::<Elf64Phdr>().read_unaligned() };
 
         match phdr.p_type {
-            PT_LOAD => load_segments.push(*phdr),
+            PT_LOAD => load_segments.push(phdr),
             PT_INTERP => {
                 let start = phdr.p_offset as usize;
                 let end = start.saturating_add(phdr.p_filesz as usize);
@@ -187,50 +192,203 @@ pub fn load_elf64(proc: &mut Process, data: &[u8], load_base: u64) -> Result<Loa
                 interp_path = Some(alloc::string::String::from_utf8_lossy(s).into_owned());
             },
             PT_PHDR => {
-                phdr_vaddr = phdr.p_vaddr + bias;
+                phdr_vaddr = phdr
+                    .p_vaddr
+                    .checked_add(bias)
+                    .ok_or(ElfError::BadPhdrTable)?;
             },
             PT_TLS => {
-                tls = Some((phdr.p_vaddr + bias, phdr.p_filesz, phdr.p_memsz));
+                tls = Some((
+                    phdr.p_vaddr
+                        .checked_add(bias)
+                        .ok_or(ElfError::BadPhdrTable)?,
+                    phdr.p_filesz,
+                    phdr.p_memsz,
+                ));
             },
             _ => {},
         }
     }
 
-    // ── second pass: map PT_LOAD segments ──────────────────────────────────
-    for seg in &load_segments {
-        let vaddr = (seg.p_vaddr + bias) as usize;
-        let memsz = seg.p_memsz as usize;
-
-        let mut flags = MappingFlags::empty();
-        if seg.p_flags & PF_R != 0 {
-            flags |= MappingFlags::READ;
-        }
-        if seg.p_flags & PF_W != 0 {
-            flags |= MappingFlags::WRITE;
-        }
-        if seg.p_flags & PF_X != 0 {
-            flags |= MappingFlags::EXEC;
-        }
-
-        let file_start = seg.p_offset as usize;
-        let file_end = file_start.saturating_add(seg.p_filesz as usize);
-        let file_data = if file_end <= data.len() {
-            &data[file_start..file_end]
-        } else {
-            &[]
-        };
-
-        proc.mm
-            .map_segment(vaddr, memsz, flags, VmaKind::Anonymous, Some(file_data))
-            .map_err(|_| ElfError::MmapFailed)?;
+    let entry = ehdr
+        .e_entry
+        .checked_add(bias)
+        .ok_or(ElfError::BadPhdrTable)?;
+    if !load_segments.iter().any(|seg| {
+        seg.p_flags & PF_X != 0
+            && seg
+                .p_vaddr
+                .checked_add(bias)
+                .is_some_and(|start| entry >= start && entry - start < seg.p_memsz)
+    }) {
+        return Err(ElfError::NotExecutableOrDyn);
     }
+    map_segments(proc, data, &load_segments, bias)?;
 
     Ok(LoadedElf {
-        entry: ehdr.e_entry + bias,
+        entry,
         load_bias: bias,
         phdr_vaddr,
         phdr_count: ehdr.e_phnum,
         interp_path,
         tls,
     })
+}
+
+/// Stage every page before changing the PCB, and undo every leaf/frame on
+/// failure. Shared PT_LOAD boundary pages merge permissions, but never W+X.
+fn map_segments(
+    proc: &mut Process,
+    data: &[u8],
+    segments: &[Elf64Phdr],
+    bias: u64,
+) -> Result<(), ElfError> {
+    const PAGE: usize = 4096;
+    const MAX_PAGES: usize = 32768;
+    let mut plan = BTreeMap::<usize, u32>::new();
+    let mut ranges = Vec::new();
+    for segment in segments {
+        if segment.p_filesz > segment.p_memsz {
+            return Err(ElfError::BadPhdrTable);
+        }
+        let start = segment
+            .p_vaddr
+            .checked_add(bias)
+            .ok_or(ElfError::BadPhdrTable)? as usize;
+        let end = start
+            .checked_add(segment.p_memsz as usize)
+            .ok_or(ElfError::BadPhdrTable)?;
+        let file_end = segment
+            .p_offset
+            .checked_add(segment.p_filesz)
+            .ok_or(ElfError::BadPhdrTable)?;
+        if file_end > data.len() as u64 || start < PAGE || end > 0x0000_8000_0000_0000 {
+            return Err(ElfError::BadPhdrTable);
+        }
+        if segment.p_align > 1
+            && (!segment.p_align.is_power_of_two()
+                || segment.p_vaddr % segment.p_align != segment.p_offset % segment.p_align)
+        {
+            return Err(ElfError::BadPhdrTable);
+        }
+        if start == end {
+            continue;
+        }
+        if ranges.iter().any(|&(lo, hi)| start < hi && end > lo) {
+            return Err(ElfError::OverlappingSegments);
+        }
+        ranges.push((start, end));
+        let mut prot = 0;
+        if segment.p_flags & PF_R != 0 {
+            prot |= PROT_READ;
+        }
+        if segment.p_flags & PF_W != 0 {
+            prot |= PROT_WRITE;
+        }
+        if segment.p_flags & PF_X != 0 {
+            prot |= PROT_EXEC;
+        }
+        for va in (start & !(PAGE - 1)..end).step_by(PAGE) {
+            if proc
+                .vmas
+                .iter()
+                .any(|vma| va < vma.end && va + PAGE > vma.start)
+            {
+                return Err(ElfError::OverlappingSegments);
+            }
+            *plan.entry(va).or_insert(0) |= prot;
+            if plan.len() > MAX_PAGES {
+                return Err(ElfError::BadPhdrTable);
+            }
+        }
+    }
+    if plan.is_empty()
+        || plan
+            .values()
+            .any(|prot| prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC))
+    {
+        return Err(ElfError::BadPhdrTable);
+    }
+    let fresh = proc.user_pagetable == 0;
+    let root = if fresh {
+        <Arch as Paging>::new_user_address_space().ok_or(ElfError::MmapFailed)?
+    } else {
+        proc.user_pagetable
+    };
+    let mut pages: Vec<(usize, usize, u32)> = Vec::new();
+    let result = (|| -> Result<(), ElfError> {
+        for (&va, &prot) in &plan {
+            if <Arch as Paging>::virt_to_phys(root, va).is_some() {
+                return Err(ElfError::OverlappingSegments);
+            }
+            let pa = crate::mm::pmm::alloc_page().ok_or(ElfError::MmapFailed)?;
+            // The boot image loader uses the same identity-backed PMM frame
+            // contract as proc::exec and mmap::anonymous.
+            unsafe {
+                core::ptr::write_bytes(pa as *mut u8, 0, PAGE);
+            }
+            pages.push((va, pa, prot));
+        }
+        for segment in segments {
+            let mut position = 0usize;
+            while position < segment.p_filesz as usize {
+                let va = segment
+                    .p_vaddr
+                    .checked_add(bias)
+                    .ok_or(ElfError::BadPhdrTable)? as usize
+                    + position;
+                let index = pages
+                    .binary_search_by_key(&(va & !(PAGE - 1)), |page| page.0)
+                    .map_err(|_| ElfError::BadPhdrTable)?;
+                let offset = va & (PAGE - 1);
+                let count = (PAGE - offset).min(segment.p_filesz as usize - position);
+                let source = segment.p_offset as usize + position;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data[source..].as_ptr(),
+                        (pages[index].1 + offset) as *mut u8,
+                        count,
+                    );
+                }
+                position += count;
+            }
+        }
+        for &(va, pa, prot) in &pages {
+            let mut flags = PageFlags::PRESENT | PageFlags::USER;
+            if prot & PROT_WRITE != 0 {
+                flags |= PageFlags::WRITE;
+            }
+            if prot & PROT_EXEC == 0 {
+                flags |= PageFlags::NX;
+            }
+            if !<Arch as Paging>::map_page(root, va, pa, flags) {
+                return Err(ElfError::MmapFailed);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for &(va, pa, _) in &pages {
+            let _ = <Arch as Paging>::unmap_page(root, va);
+            crate::mm::pmm::free_page(pa);
+        }
+        if fresh {
+            <Arch as Paging>::free_page_table(root);
+        }
+        return Err(error);
+    }
+    proc.user_pagetable = root;
+    for (va, _, prot) in pages {
+        proc.vmas.push(Vma {
+            start: va,
+            end: va + PAGE,
+            prot,
+            flags: MAP_PRIVATE,
+            kind: VmaKind::Anonymous,
+            file_offset: 0,
+            locked: false,
+        });
+    }
+    proc.vmas.sort_unstable_by_key(|vma| vma.start);
+    Ok(())
 }

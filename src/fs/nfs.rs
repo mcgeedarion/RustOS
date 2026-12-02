@@ -259,7 +259,7 @@ fn rpc_call(
     // sendto
     let sent = crate::net::udp::udp_send_raw(sock, &pkt, client.server_ip, port);
     if sent < 0 {
-        crate::fs::io_syscalls::sys_close(sock);
+        crate::net::socket::socket_close(sock);
         return None;
     }
 
@@ -267,7 +267,7 @@ fn rpc_call(
     let deadline = crate::time::monotonic_ns() + 5_000_000_000;
     loop {
         if let Some(reply) = crate::net::udp::udp_recv_nonblock(sock) {
-            crate::fs::io_syscalls::sys_close(sock);
+            crate::net::socket::socket_close(sock);
             // Verify XID and REPLY.
             if reply.len() < 8 {
                 return None;
@@ -280,7 +280,7 @@ fn rpc_call(
             return Some(reply);
         }
         if crate::time::monotonic_ns() > deadline {
-            crate::fs::io_syscalls::sys_close(sock);
+            crate::net::socket::socket_close(sock);
             return None;
         }
         core::hint::spin_loop();

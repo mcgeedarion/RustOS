@@ -14,6 +14,7 @@ use spin::Mutex;
 pub const ETH_HDR_LEN: usize = 14;
 const ETHERTYPE_IP: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
+const ETHERTYPE_IPV6: u16 = 0x86DD;
 const BCAST_MAC: [u8; 6] = [0xFF; 6];
 
 /// A 6-byte IEEE 802.3 MAC address.
@@ -101,7 +102,9 @@ pub fn send(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) {
     frame[12] = (ethertype >> 8) as u8;
     frame[13] = ethertype as u8;
     frame[ETH_HDR_LEN..].copy_from_slice(payload);
-    crate::drivers::nic::send_frame(&frame);
+    // The lower layers currently expose a fire-and-forget transmit path.
+    // Use the real NIC selector, rather than a nonexistent compatibility hook.
+    let _ = crate::drivers::nic::send(&frame);
 }
 
 /// Broadcast an Ethernet frame (used for ARP requests, DHCP discovers, etc.).
@@ -123,6 +126,7 @@ pub fn receive_frame(frame: &[u8]) {
     match ethertype {
         ETHERTYPE_ARP => arp::receive(src_mac, payload),
         ETHERTYPE_IP => ip::receive(payload),
+        ETHERTYPE_IPV6 => crate::net::ipv6::receive6(payload),
         _ => {},
     }
 }

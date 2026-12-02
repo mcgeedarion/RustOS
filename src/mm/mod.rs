@@ -39,6 +39,7 @@ pub mod mlock;
 pub mod mmap;
 pub mod oom_handler;
 pub mod page_fault;
+pub(crate) mod pe_image;
 pub mod phys;
 pub mod pkeys;
 pub mod pmm;

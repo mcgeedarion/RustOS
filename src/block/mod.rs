@@ -7,6 +7,14 @@ use spin::Mutex;
 
 pub mod virtio_blk;
 
+pub fn read_blocks(lba: u64, count: u32) -> Option<Vec<u8>> {
+    let end = lba.checked_add(count as u64)?;
+    if !virtio_blk::is_present() || end > virtio_blk::sector_count() {
+        return None;
+    }
+    crate::drivers::block::read_sectors_vec(lba, count)
+}
+
 pub trait BlockDev {
     fn read(&self, lba: u64, buf: &mut [u8]);
     fn write(&self, lba: u64, buf: &[u8]);
@@ -129,6 +137,9 @@ impl crate::fs::scheme_table::Scheme for BlkScheme {
         path: &str,
         _flags: scheme_api::OpenFlags,
     ) -> Result<scheme_api::SchemeFileId, scheme_api::SchemeError> {
+        if !virtio_blk::is_present() {
+            return Err(scheme_api::SchemeError::NotFound);
+        }
         match path.trim_matches('/') {
             "" | "0" | "virtio0" | "disk0" => Ok(alloc_handle(BlkHandle { offset: 0 })),
             _ => Err(scheme_api::SchemeError::NotFound),
@@ -199,12 +210,12 @@ impl crate::fs::scheme_table::Scheme for BlkScheme {
         let base = match whence {
             0 => 0i128,
             1 => handle.offset as i128,
-            2 => return Err(scheme_api::SchemeError::InvalidArg), // unknown disk size
+            2 => virtio_blk::sector_count() as i128 * SECTOR_SIZE as i128,
             _ => return Err(scheme_api::SchemeError::InvalidArg),
         };
 
         let new = base + offset as i128;
-        if new < 0 {
+        if new < 0 || new > u64::MAX as i128 {
             return Err(scheme_api::SchemeError::InvalidArg);
         }
 

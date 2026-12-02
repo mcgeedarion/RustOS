@@ -33,6 +33,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI32, Ordering};
 use spin::Mutex;
 
 const O_RDONLY: i32 = 0;
@@ -60,11 +61,23 @@ pub struct FdEntry {
 }
 
 #[derive(Debug)]
-struct BackingLifetime(usize);
+struct BackingLifetime {
+    backing_fd: usize,
+    status_flags: AtomicI32,
+}
+
+impl BackingLifetime {
+    fn new(backing_fd: usize, flags: i32) -> Self {
+        Self {
+            backing_fd,
+            status_flags: AtomicI32::new(flags),
+        }
+    }
+}
 
 impl Drop for BackingLifetime {
     fn drop(&mut self) {
-        close_backing(self.0);
+        close_backing(self.backing_fd);
     }
 }
 
@@ -75,18 +88,14 @@ impl FdEntry {
             1 => O_WRONLY,
             _ => O_RDWR,
         };
-        let fl = if flags & O_APPEND != 0 {
-            fl | 0o2000
-        } else {
-            fl
-        };
+        let fl = fl | (flags & (O_APPEND | O_NONBLOCK)) as i32;
         FdEntry {
             backing_fd,
             path,
             cloexec: flags & O_CLOEXEC_FLAG != 0,
             nonblock: flags & O_NONBLOCK != 0,
             fl_flags: fl,
-            lifetime: Arc::new(BackingLifetime(backing_fd)),
+            lifetime: Arc::new(BackingLifetime::new(backing_fd, fl)),
         }
     }
 }
@@ -141,7 +150,8 @@ fn check_nofile(pid: usize, table: &ProcFdTable) -> bool {
 
 fn nofile_limit(pid: usize) -> usize {
     crate::proc::scheduler::with_proc(pid, |p| p.rlimits.get(RLIMIT_NOFILE).0)
-        .unwrap_or(1024).min(isize::MAX as u64) as usize
+        .unwrap_or(1024)
+        .min(isize::MAX as u64) as usize
 }
 
 pub fn proc_fd_alloc(pid: usize, stdin_bfd: usize, stdout_bfd: usize, stderr_bfd: usize) {
@@ -154,7 +164,7 @@ pub fn proc_fd_alloc(pid: usize, stdin_bfd: usize, stdout_bfd: usize, stderr_bfd
             cloexec: false,
             nonblock: false,
             fl_flags: O_RDONLY,
-            lifetime: Arc::new(BackingLifetime(stdin_bfd)),
+            lifetime: Arc::new(BackingLifetime::new(stdin_bfd, O_RDONLY)),
         },
     );
     table.insert(
@@ -165,7 +175,7 @@ pub fn proc_fd_alloc(pid: usize, stdin_bfd: usize, stdout_bfd: usize, stderr_bfd
             cloexec: false,
             nonblock: false,
             fl_flags: O_WRONLY,
-            lifetime: Arc::new(BackingLifetime(stdout_bfd)),
+            lifetime: Arc::new(BackingLifetime::new(stdout_bfd, O_WRONLY)),
         },
     );
     table.insert(
@@ -176,7 +186,7 @@ pub fn proc_fd_alloc(pid: usize, stdin_bfd: usize, stdout_bfd: usize, stderr_bfd
             cloexec: false,
             nonblock: false,
             fl_flags: O_WRONLY,
-            lifetime: Arc::new(BackingLifetime(stderr_bfd)),
+            lifetime: Arc::new(BackingLifetime::new(stderr_bfd, O_WRONLY)),
         },
     );
     PROC_FD_TABLES.lock().insert(pid, table);
@@ -290,8 +300,20 @@ pub fn proc_fd_open(pid: usize, path: &str, flags: u32, _mode: u32) -> isize {
                     let fd = crate::fs::sysfs::sysfs_open(path, flags);
                     (fd, Some(path.into()))
                 },
-                None if crate::fs::vfs_ops::stat(path).map(|s| s.mode & 0o170000 == 0o010000).unwrap_or(false) => {
+                None if crate::fs::vfs_ops::stat(path)
+                    .map(|s| s.mode & 0o170000 == 0o010000)
+                    .unwrap_or(false) =>
+                {
                     match crate::fs::pipe::open_named(path, flags) {
+                        Ok(fd) => (fd as isize, Some(path.into())),
+                        Err(e) => (e, None),
+                    }
+                },
+                None if crate::fs::vfs_ops::stat(path)
+                    .map(|s| matches!(s.mode & 0o170000, 0o020000 | 0o060000))
+                    .unwrap_or(false) =>
+                {
+                    match crate::fs::devfs::open_node(path, flags) {
                         Ok(fd) => (fd as isize, Some(path.into())),
                         Err(e) => (e, None),
                     }
@@ -332,7 +354,10 @@ pub fn proc_fd_close(pid: usize, fd: usize) -> isize {
 
     match entry {
         None => -9,
-        Some(e) => { drop(e); 0 },
+        Some(e) => {
+            drop(e);
+            0
+        },
     }
 }
 
@@ -348,16 +373,20 @@ pub fn proc_fd_dup2(pid: usize, old_fd: usize, new_fd: usize) -> isize {
     if old_fd == new_fd {
         return old_fd as isize;
     }
-    if new_fd >= nofile_limit(pid) { return -9; }
+    if new_fd >= nofile_limit(pid) {
+        return -9;
+    }
     old_entry.cloexec = false;
 
     let mut lock = PROC_FD_TABLES.lock();
     if !lock.contains_key(&pid) {
         lock.insert(pid, ProcFdTable::default());
     }
-    let replaced = lock.get_mut(&pid)
+    let replaced = lock
+        .get_mut(&pid)
         .unwrap_or_else(|| panic!("proc fd table inserted"))
-        .fds.insert(new_fd, old_entry);
+        .fds
+        .insert(new_fd, old_entry);
     drop(lock);
     drop(replaced);
     new_fd as isize
@@ -365,25 +394,40 @@ pub fn proc_fd_dup2(pid: usize, old_fd: usize, new_fd: usize) -> isize {
 
 /// Duplicate an existing open-file description without reopening its backing
 /// object. Snapshots and duplicate descriptors share its final-close lifetime.
-pub fn proc_fd_dup_into(from_pid: usize, fd: usize, to_pid: usize, min: usize, cloexec: bool) -> isize {
+pub fn proc_fd_dup_into(
+    from_pid: usize,
+    fd: usize,
+    to_pid: usize,
+    min: usize,
+    cloexec: bool,
+) -> isize {
     let limit = nofile_limit(to_pid);
-    if min >= limit { return -22; }
+    if min >= limit {
+        return -22;
+    }
     let mut lock = PROC_FD_TABLES.lock();
     let mut entry = match lock.get(&from_pid).and_then(|t| t.get(fd)).cloned() {
         Some(entry) => entry,
         None => return -9,
     };
     entry.cloexec = cloexec;
-    if !lock.contains_key(&to_pid) { lock.insert(to_pid, ProcFdTable::default()); }
+    if !lock.contains_key(&to_pid) {
+        lock.insert(to_pid, ProcFdTable::default());
+    }
     let table = lock.get_mut(&to_pid).unwrap();
     let new_fd = table.alloc_fd(min);
-    if new_fd >= limit { return -24; }
+    if new_fd >= limit {
+        return -24;
+    }
     table.insert(new_fd, entry);
     new_fd as isize
 }
 
 pub fn proc_fd_get(pid: usize, fd: usize) -> Option<FdEntry> {
-    PROC_FD_TABLES.lock().get(&pid)?.get(fd).cloned()
+    let mut entry = PROC_FD_TABLES.lock().get(&pid)?.get(fd).cloned()?;
+    entry.fl_flags = entry.lifetime.status_flags.load(Ordering::Acquire);
+    entry.nonblock = entry.fl_flags & O_NONBLOCK as i32 != 0;
+    Some(entry)
 }
 
 pub fn proc_fd_backing(pid: usize, fd: usize) -> isize {
@@ -402,11 +446,25 @@ pub fn proc_fd_set_cloexec(pid: usize, fd: usize, val: bool) {
 }
 
 pub fn proc_fd_set_nonblock(pid: usize, fd: usize, val: bool) {
-    PROC_FD_TABLES
-        .lock()
-        .get_mut(&pid)
-        .and_then(|t| t.get_mut(fd))
-        .map(|e| e.nonblock = val);
+    let entry = match proc_fd_get(pid, fd) {
+        Some(e) => e,
+        None => return,
+    };
+    if val {
+        entry
+            .lifetime
+            .status_flags
+            .fetch_or(O_NONBLOCK as i32, Ordering::AcqRel);
+    } else {
+        entry
+            .lifetime
+            .status_flags
+            .fetch_and(!(O_NONBLOCK as i32), Ordering::AcqRel);
+    }
+    let flags = entry.lifetime.status_flags.load(Ordering::Acquire);
+    crate::fs::fcntl::set_fl(entry.backing_fd, flags);
+    crate::fs::fcntl::set_nonblock(entry.backing_fd, flags & O_NONBLOCK as i32 != 0);
+    crate::fs::pipe::update_status_flags(entry.backing_fd, flags);
 }
 
 pub fn proc_fd_getfl(pid: usize, fd: usize) -> i32 {
@@ -414,19 +472,27 @@ pub fn proc_fd_getfl(pid: usize, fd: usize) -> i32 {
         .lock()
         .get(&pid)
         .and_then(|t| t.get(fd))
-        .map(|e| e.fl_flags)
+        .map(|e| e.lifetime.status_flags.load(Ordering::Acquire))
         .unwrap_or(O_RDWR)
 }
 
 pub fn proc_fd_setfl(pid: usize, fd: usize, flags: i32) {
-    PROC_FD_TABLES
-        .lock()
-        .get_mut(&pid)
-        .and_then(|t| t.get_mut(fd))
-        .map(|e| {
-            e.fl_flags = flags;
-            e.nonblock = flags & 0o4000 != 0;
+    let entry = match proc_fd_get(pid, fd) {
+        Some(e) => e,
+        None => return,
+    };
+    // Access mode belongs to the open-file description and cannot be changed
+    // by F_SETFL. Only implemented mutable status bits are accepted here.
+    let mutable = (O_APPEND | O_NONBLOCK) as i32;
+    let _ = entry
+        .lifetime
+        .status_flags
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some((old & !mutable) | (flags & mutable))
         });
+    let flags = entry.lifetime.status_flags.load(Ordering::Acquire);
+    crate::fs::fcntl::set_fl(entry.backing_fd, flags);
+    crate::fs::fcntl::set_nonblock(entry.backing_fd, flags & O_NONBLOCK as i32 != 0);
 }
 
 pub fn proc_fd_path(pid: usize, fd: usize) -> Option<String> {
@@ -453,7 +519,11 @@ pub fn proc_fd_install(
 
 /// Consumes ownership of the backing descriptor, including on failure.
 pub fn proc_fd_install_checked(
-    pid: usize, bfd: usize, path: Option<String>, flags: u32, preferred: Option<usize>,
+    pid: usize,
+    bfd: usize,
+    path: Option<String>,
+    flags: u32,
+    preferred: Option<usize>,
 ) -> Result<usize, isize> {
     let limit = nofile_limit(pid);
     let entry = FdEntry::new(bfd, path, flags);
@@ -483,11 +553,16 @@ pub fn proc_fd_install_checked(
 }
 
 fn close_backing(bfd: usize) {
-    if bfd <= 2 { return; }
+    if bfd <= 2 {
+        return;
+    }
     crate::fs::fcntl::close_fd_meta(bfd);
     crate::fs::poll::on_backing_close(bfd);
     if crate::fs::poll::is_epoll_fd(bfd) {
         crate::fs::poll::epoll_close(bfd);
+    } else if crate::fs::vfs_uring::close_uring_fd(bfd) {
+        // The ring releases its resources only after the final descriptor or
+        // registered-file snapshot drops this open-file description.
     } else if crate::fs::scheme_fd::is_scheme_fd(bfd) {
         crate::fs::scheme_fd::scheme_fd_close(bfd);
     } else if crate::proc::namespace::is_ns_fd(bfd) {

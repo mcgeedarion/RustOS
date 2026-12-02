@@ -122,12 +122,19 @@ pub fn sysfs_list_dir(path: &str) -> Option<Vec<DirEntry>> {
 }
 
 fn full_path(path: &str) -> String {
-    if path == "/sys" || path.starts_with("/sys/") { path.trim_end_matches('/').into() }
-    else { alloc::format!("/sys/{}", path.trim_matches('/')).trim_end_matches('/').into() }
+    if path == "/sys" || path.starts_with("/sys/") {
+        path.trim_end_matches('/').into()
+    } else {
+        alloc::format!("/sys/{}", path.trim_matches('/'))
+            .trim_end_matches('/')
+            .into()
+    }
 }
 
 fn inode_for(path: &str) -> u64 {
-    path.bytes().fold(0xcbf29ce484222325u64, |hash, b| (hash ^ b as u64).wrapping_mul(0x100000001b3))
+    path.bytes().fold(0xcbf29ce484222325u64, |hash, b| {
+        (hash ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 pub fn read_all(path: &str) -> Result<Vec<u8>, isize> {
@@ -142,20 +149,29 @@ pub fn stat(path: &str) -> Result<crate::fs::vfs_ops::KStat, isize> {
     let path = full_path(path);
     let (content, is_dir) = generate(&path).ok_or(-2isize)?;
     Ok(crate::fs::vfs_ops::KStat {
-        ino: inode_for(&path), mode: if is_dir { 0o040555 } else { 0o100444 },
-        nlink: if is_dir { 2 } else { 1 }, size: content.len() as u64,
-        blksize: 4096, is_dir, ..Default::default()
+        ino: inode_for(&path),
+        mode: if is_dir { 0o040555 } else { 0o100444 },
+        nlink: if is_dir { 2 } else { 1 },
+        size: content.len() as u64,
+        blksize: 4096,
+        is_dir,
+        ..Default::default()
     })
 }
 
 pub fn readdir(path: &str) -> Result<Vec<crate::fs::vfs::ops::DirEntry>, isize> {
     let path = full_path(path);
-    Ok(static_children(&path).ok_or(-20isize)?.into_iter().map(|entry| {
-        crate::fs::vfs::ops::DirEntry {
-            ino: inode_for(&alloc::format!("{}/{}", path, entry.name)), name: entry.name,
-            is_dir: entry.is_dir, mode: if entry.is_dir { 0o040555 } else { 0o100444 }, size: 0,
-        }
-    }).collect())
+    Ok(static_children(&path)
+        .ok_or(-20isize)?
+        .into_iter()
+        .map(|entry| crate::fs::vfs::ops::DirEntry {
+            ino: inode_for(&alloc::format!("{}/{}", path, entry.name)),
+            name: entry.name,
+            is_dir: entry.is_dir,
+            mode: if entry.is_dir { 0o040555 } else { 0o100444 },
+            size: 0,
+        })
+        .collect())
 }
 
 /// Build "0000:BB:DD.F" BDF strings for every enumerated PCI device.
@@ -380,9 +396,7 @@ fn static_children(path: &str) -> Option<Vec<DirEntry>> {
                 return None;
             } else {
                 // Only show children for BDF dirs that actually exist.
-                pci_lookup_by_bdf(tail)
-                    .map(|_| vec![fil("vendor"), fil("device"), fil("class")])
-                    ?
+                pci_lookup_by_bdf(tail).map(|_| vec![fil("vendor"), fil("device"), fil("class")])?
             }
         },
         "/sys/class" => vec![dir("net")],
@@ -397,7 +411,7 @@ fn static_children(path: &str) -> Option<Vec<DirEntry>> {
 }
 
 fn cpu_count() -> usize {
-    crate::smp::num_cpus().max(1)
+    crate::smp::num_cpus().max(1) as usize
 }
 
 struct SysSchemeFd {

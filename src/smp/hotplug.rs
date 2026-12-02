@@ -121,6 +121,8 @@ pub enum HotplugError {
     Timeout,
     /// Resources unavailable
     NoMemory,
+    /// Task migration and target-side park are not implemented.
+    UnsupportedOperation,
     /// Callback registration failed
     CallbackFailed,
 }
@@ -138,6 +140,7 @@ impl fmt::Display for HotplugError {
             HotplugError::CpuNotPresent(id) => write!(f, "CPU {} not present", id),
             HotplugError::Timeout => write!(f, "Hotplug operation timed out"),
             HotplugError::NoMemory => write!(f, "Out of memory for hotplug operation"),
+            HotplugError::UnsupportedOperation => write!(f, "CPU operation is not supported"),
             HotplugError::CallbackFailed => write!(f, "Callback registration failed"),
         }
     }
@@ -312,6 +315,11 @@ pub unsafe fn init() -> HotplugResult<()> {
     for cpu_id in 0..crate::smp::num_cpus() {
         if let Some(info) = crate::smp::cpu_info(cpu_id) {
             mgr.init_cpu(cpu_id, info.hw_id, info.is_bsp)?;
+            #[cfg(target_arch = "x86_64")]
+            if !info.is_bsp && crate::arch::x86_64::apic::is_ap_ready(cpu_id) {
+                mgr.get_cpu_state(cpu_id)?.set_state(CpuState::Online);
+                mgr.online_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -352,26 +360,7 @@ pub unsafe fn cpu_up(cpu_id: u32) -> HotplugResult<()> {
     {
         use crate::arch::x86_64::apic;
 
-        // Get hardware APIC ID
-        let hw_id = cpu_state.hw_id;
-
-        // Send INIT-SIPI sequence to start the AP
-        if let Some(info) = crate::smp::cpu_info(cpu_id) {
-            apic::wakeup_ap(info.hw_id, cpu_id);
-        }
-
-        // Wait for CPU to signal it's ready
-        let timeout = 1_000_000; // ~1 second at 1MHz
-        let mut count = 0;
-        while count < timeout {
-            if cpu_state.get_state() == CpuState::Online {
-                break;
-            }
-            core::hint::spin_loop();
-            count += 1;
-        }
-
-        if count >= timeout {
+        if !apic::wakeup_ap(cpu_state.hw_id, cpu_id) {
             cpu_state.set_state(CpuState::Offline);
             return Err(HotplugError::Timeout);
         }
@@ -424,35 +413,9 @@ pub unsafe fn cpu_down(cpu_id: u32) -> HotplugResult<()> {
         return Err(HotplugError::Timeout);
     }
 
-    // Transition to Dying
-    cpu_state.try_transition(CpuState::Online, CpuState::Dying);
-    mgr.notify_callbacks(cpu_id, CpuState::Dying);
-
-    // Migrate tasks away from this CPU (architecture-specific)
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::arch::x86_64::apic;
-
-        // Disable local APIC to prevent further interrupts
-        apic::disable_local();
-
-        // Flush TLB entries for this CPU
-        crate::arch::x86_64::paging::flush_tlb_local();
-    }
-
-    // Transition to Dead
-    cpu_state.set_state(CpuState::Dead);
-    mgr.notify_callbacks(cpu_id, CpuState::Dead);
-
-    // Final cleanup and transition to Offline
-    cpu_state.set_state(CpuState::Offline);
-    mgr.notify_callbacks(cpu_id, CpuState::Offline);
-
-    // Update online count
-    let _ = mgr.online_count.fetch_sub(1, Ordering::Relaxed);
-
-    log::info!("CPU {} taken offline", cpu_id);
-    Ok(())
+    // Disabling the caller's LAPIC does not offline the target CPU. Leave
+    // hardware/bookkeeping intact until migration and target-side park exist.
+    Err(HotplugError::UnsupportedOperation)
 }
 
 /// Check if a CPU is currently online and schedulable

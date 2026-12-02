@@ -93,7 +93,7 @@ fn serial_write_early(bytes: &[u8]) {
             unsafe {
                 // Write to COM1 serial port directly
                 core::arch::asm!(
-                    "outb %al, %dx",
+                    "out dx, al",
                     in("al") b,
                     in("dx") 0x3F8u16,
                     options(nostack, preserves_flags)

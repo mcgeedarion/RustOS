@@ -360,6 +360,90 @@ extern "C" {
     static ap_trampoline_end: u8;
 }
 
+core::arch::global_asm!(include_str!("ap_boot.s"));
+
+static AP_START_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static AP_READY: [AtomicBool; crate::smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; crate::smp::MAX_CPUS];
+
+pub(crate) fn mark_ap_ready(cpu_id: u32) {
+    AP_READY[cpu_id as usize].store(true, Ordering::Release);
+}
+
+pub fn is_ap_ready(cpu_id: u32) -> bool {
+    AP_READY
+        .get(cpu_id as usize)
+        .map_or(false, |ready| ready.load(Ordering::Acquire))
+}
+
+/// Start one AP and wait until it consumes the shared trampoline slots.
+/// A timeout is failure, not an online CPU. Retain memory on timeout because
+/// the AP might still be executing the startup sequence.
+pub fn wakeup_ap(apic_id: u32, cpu_id: u32) -> bool {
+    if cpu_id as usize >= crate::smp::MAX_CPUS || is_ap_ready(cpu_id) {
+        return false;
+    }
+    let _startup = AP_START_LOCK.lock();
+    let tram_base = ml::TRAMPOLINE_PHYS;
+    unsafe {
+        let cr3 = super::paging::current_cr3();
+        if cr3 > u32::MAX as usize {
+            return false;
+        }
+        let src = core::ptr::addr_of!(ap_trampoline_start);
+        let len = core::ptr::addr_of!(ap_trampoline_end) as usize - src as usize;
+        if len > 0xE00 {
+            return false;
+        }
+        let dst = higher_half::phys_to_virt(tram_base) as *mut u8;
+        core::ptr::copy_nonoverlapping(src, dst, len);
+        // The bootstrap GDT must be below 4 GiB, unlike the BSP's GDT.
+        let gdt = dst.add(0xE00) as *mut u64;
+        core::ptr::write_volatile(gdt, 0);
+        core::ptr::write_volatile(gdt.add(1), 0x00AF_9A00_0000_FFFF);
+        core::ptr::write_volatile(gdt.add(2), 0x00CF_9200_0000_FFFF);
+        core::ptr::write_unaligned(dst.add(tram::GDT_PTR_OFFSET) as *mut u16, 23);
+        core::ptr::write_unaligned(
+            dst.add(tram::GDT_PTR_OFFSET + 2) as *mut u64,
+            tram_base + 0xE00,
+        );
+        core::ptr::write_volatile(
+            dst.add(0xFE0) as *mut u64,
+            crate::smp::ap_entry as *const () as u64,
+        );
+        core::ptr::write_volatile(dst.add(tram::PML4_OFFSET) as *mut u64, cr3 as u64);
+        core::ptr::write_volatile(
+            dst.add(tram::KSTACK_OFFSET) as *mut u64,
+            allocate_ap_stack(cpu_id),
+        );
+        core::ptr::write_volatile(dst.add(tram::CPU_ID_OFFSET) as *mut u32, cpu_id);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        icr_wait_idle();
+        icr_write(
+            apic_id,
+            ml::ICR_DELIVERY_INIT | ml::ICR_LEVEL_ASSERT | ml::ICR_TRIGGER_LEVEL,
+        );
+        icr_wait_idle();
+        busy_wait_us(10_000);
+        icr_write(
+            apic_id,
+            ml::ICR_DELIVERY_INIT | ml::ICR_LEVEL_DEASSERT | ml::ICR_TRIGGER_LEVEL,
+        );
+        icr_wait_idle();
+        busy_wait_us(200);
+        send_sipi(apic_id, (tram_base >> 12) as u8);
+        busy_wait_us(200);
+        send_sipi(apic_id, (tram_base >> 12) as u8);
+    }
+    for _ in 0..10_000 {
+        if is_ap_ready(cpu_id) {
+            return true;
+        }
+        busy_wait_us(100);
+    }
+    false
+}
+
 /// Copy the trampoline into the low page, fill BSP-supplied slots, then
 /// fire INIT–SIPI–SIPI for every non-BSP CPU in the topology table.
 ///
@@ -368,58 +452,6 @@ extern "C" {
 /// Must be called AFTER `calibrate_lapic_timer()` so `busy_wait_us()` is
 /// accurate.
 pub fn start_all_aps() {
-    let tram_page = (ml::TRAMPOLINE_PHYS >> 12) as u8;
-    let tram_base = ml::TRAMPOLINE_PHYS;
-
-    unsafe {
-        let src = &ap_trampoline_start as *const u8;
-        let end = &ap_trampoline_end as *const u8;
-        let len = end as usize - src as usize;
-        let dst = higher_half::phys_to_virt(tram_base) as *mut u8;
-        core::ptr::copy_nonoverlapping(src, dst, len);
-    }
-
-    unsafe {
-        let cr3: u64;
-        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
-        let slot =
-            higher_half::phys_to_virt(tram_base + tram::GDT_PTR_OFFSET as u64 - 0x20) as *mut u64; // PML4 slot = TRAMPOLINE_PHYS + 0xFF0
-        let pml4_slot = higher_half::phys_to_virt(tram_base + tram::PML4_OFFSET as u64) as *mut u64;
-        let _ = slot;
-        core::ptr::write_volatile(pml4_slot, cr3 & !0xFFFu64);
-    }
-
-    unsafe {
-        let gdt_slot =
-            higher_half::phys_to_virt(tram_base + tram::GDT_PTR_OFFSET as u64) as *mut u8;
-        core::arch::asm!("sgdt [{p}]", p = in(reg) gdt_slot, options(nostack));
-    }
-
-    unsafe {
-        icr_wait_idle();
-        // Deassert to ensure clean state.
-        icr_write(0,
-            ml::ICR_DELIVERY_INIT
-            | ml::ICR_LEVEL_DEASSERT
-            | ml::ICR_TRIGGER_LEVEL
-            | (3 << 18))  // all-including-self shorthand
-        ;
-        icr_wait_idle();
-    }
-    busy_wait_us(10_000); // 10 ms — now calibrated
-
-    unsafe {
-        icr_wait_idle();
-        icr_write(0,
-            ml::ICR_DELIVERY_INIT
-            | ml::ICR_LEVEL_ASSERT
-            | ml::ICR_TRIGGER_LEVEL
-            | (3 << 18))  // all-except-self shorthand
-        ;
-        icr_wait_idle();
-    }
-    busy_wait_us(10_000);
-
     let total = crate::smp::num_cpus();
     for cpu_id in 0..total {
         let info = match crate::smp::cpu_info(cpu_id) {
@@ -427,29 +459,10 @@ pub fn start_all_aps() {
             _ => continue,
         };
 
-        let stack_top = allocate_ap_stack(cpu_id);
-
-        unsafe {
-            let stack_slot =
-                higher_half::phys_to_virt(tram_base + tram::KSTACK_OFFSET as u64) as *mut u64;
-            let cpuid_slot =
-                higher_half::phys_to_virt(tram_base + tram::CPU_ID_OFFSET as u64) as *mut u32;
-            core::ptr::write_volatile(stack_slot, stack_top);
-            core::ptr::write_volatile(cpuid_slot, cpu_id);
+        if !wakeup_ap(info.hw_id, cpu_id) {
+            log::error!("apic: CPU {} failed to acknowledge startup", cpu_id);
+            break;
         }
-
-        // Full fence — AP must see stack/cpu_id before it reads them.
-        core::sync::atomic::fence(Ordering::SeqCst);
-
-        unsafe {
-            send_sipi(info.hw_id, tram_page);
-            busy_wait_us(200);
-            send_sipi(info.hw_id, tram_page); // second SIPI per MP spec §B.4
-            busy_wait_us(200);
-        }
-
-        #[cfg(feature = "boot_debug")]
-        log::debug!("apic: SIPI → apic_id={} cpu={}", info.hw_id, cpu_id);
     }
 }
 

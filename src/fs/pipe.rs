@@ -79,7 +79,9 @@
 
 extern crate alloc;
 use crate::core::fast_hash::KernelFastMap;
-use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
@@ -115,6 +117,7 @@ struct PipeInner {
     write_open: u32,
     read_open: u32,
     nonblocking: bool,
+    read_reserved: bool,
 }
 
 impl PipeInner {
@@ -126,6 +129,7 @@ impl PipeInner {
             write_open: 1,
             read_open: 1,
             nonblocking,
+            read_reserved: false,
         }
     }
 
@@ -204,6 +208,129 @@ impl PipeTable {
 
 static PIPE_TABLE: Mutex<PipeTable> = Mutex::new(PipeTable::new());
 static NEXT_PIPE_FD: AtomicUsize = AtomicUsize::new(0);
+static END_FLAGS: Mutex<KernelFastMap<usize, bool>> = Mutex::new(KernelFastMap::new());
+static NAMED_PIPES: Mutex<BTreeMap<(String, u64), Weak<PipeState>>> = Mutex::new(BTreeMap::new());
+
+fn endpoint_nonblocking(bfd: usize, fallback: bool) -> bool {
+    END_FLAGS.lock().get(&bfd).copied().unwrap_or(fallback)
+}
+
+pub fn update_status_flags(backing: usize, flags: i32) {
+    if let Some(bfd) = backing_pipe_fd(backing) {
+        END_FLAGS.lock().insert(bfd, flags & 0o4000 != 0);
+        let state = { PIPE_TABLE.lock().get(bfd) };
+        if let Some(state) = state {
+            state.read_wq.wake(POLLIN);
+            state.write_wq.wake(POLLOUT);
+        }
+    }
+}
+
+pub fn create_named_pipe(path: &str, mode: u32) -> isize {
+    crate::fs::vfs::special::create_special(path, 0o010000 | (mode & 0o7777), 0)
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
+}
+
+/// Each open owns one endpoint; aliases/fork share that endpoint's central
+/// FdEntry lifetime. A weak inode-keyed registry does not keep closed FIFOs alive.
+pub fn open_named(path: &str, flags: u32) -> Result<usize, isize> {
+    let path = crate::fs::vfs::resolve_path(path, 0)?;
+    let stat = crate::fs::vfs_ops::stat(&path)?;
+    if stat.mode & 0o170000 != 0o010000 {
+        return Err(-22);
+    }
+    let access = flags & 3;
+    if access > 1 {
+        return Err(-95);
+    } // bidirectional FIFO opens are not implemented
+    let creds = crate::proc::current_creds();
+    let perm = crate::fs::vfs::perm::InodePerm {
+        uid: stat.uid,
+        gid: stat.gid,
+        mode: stat.mode,
+    };
+    if access == 0 {
+        crate::fs::vfs::perm::check_read(creds, perm).map_err(isize::from)?;
+    } else {
+        crate::fs::vfs::perm::check_write(creds, perm, false).map_err(isize::from)?;
+    }
+    let handle = crate::fs::mount::resolve(&path)?;
+    let prefix = path[..path.len().saturating_sub(handle.subpath.len())].into();
+    let state = {
+        let mut names = NAMED_PIPES.lock();
+        names.retain(|_, value| value.strong_count() != 0);
+        let key = (prefix, stat.ino);
+        if let Some(state) = names.get(&key).and_then(Weak::upgrade) {
+            state
+        } else {
+            let state = Arc::new(PipeState::new(false));
+            {
+                let mut inner = state.inner.lock();
+                inner.read_open = 0;
+                inner.write_open = 0;
+            }
+            names.insert(key, Arc::downgrade(&state));
+            state
+        }
+    };
+    let nonblock = flags & 0o4000 != 0;
+    {
+        let mut inner = state.inner.lock();
+        if access == 1 && nonblock && inner.read_open == 0 {
+            return Err(-6);
+        }
+        if access == 0 {
+            inner.read_open += 1;
+        } else {
+            inner.write_open += 1;
+        }
+    }
+    let (read, write) = alloc_pipe_fds();
+    let end = if access == 0 { read } else { write };
+    PIPE_TABLE.lock().insert(end, Arc::clone(&state));
+    END_FLAGS.lock().insert(end, nonblock);
+    state.read_wq.wake(POLLIN);
+    state.write_wq.wake(POLLOUT);
+    if !nonblock {
+        let cancel =
+            crate::proc::scheduler::task_cancel_token(crate::proc::scheduler::current_pid());
+        loop {
+            let available = {
+                let inner = state.inner.lock();
+                if access == 0 {
+                    inner.write_open
+                } else {
+                    inner.read_open
+                }
+            };
+            if available != 0 {
+                break;
+            }
+            let queue = if access == 0 {
+                &state.read_wq
+            } else {
+                &state.write_wq
+            };
+            if queue.wait(
+                if access == 0 { POLLIN } else { POLLOUT },
+                cancel.as_deref(),
+                None,
+            ) == WakeReason::Cancelled
+            {
+                sys_close_pipe(end);
+                return Err(EINTR);
+            }
+        }
+    }
+    let backing = crate::fs::scheme_fd::alloc_scheme_backing_fd();
+    crate::fs::scheme_fd::scheme_fd_register(
+        backing,
+        Arc::new(PipeScheme::new(read)),
+        SchemeFileId(access as u64),
+    );
+    Ok(backing)
+}
 
 fn alloc_pipe_fds() -> (usize, usize) {
     let off = NEXT_PIPE_FD.fetch_add(2, Ordering::Relaxed);
@@ -225,26 +352,36 @@ pub fn is_pipe_fd(user_fd: usize) -> bool {
 pub fn user_pipe_backing(user_fd: usize) -> Option<usize> {
     let pid = crate::proc::scheduler::current_pid();
     let bfd = crate::fs::process_fd::proc_fd_backing(pid, user_fd);
-    if bfd < 0 { return None; }
+    if bfd < 0 {
+        return None;
+    }
     backing_pipe_fd(bfd as usize)
 }
 
 pub fn backing_pipe_fd(bfd: usize) -> Option<usize> {
-    if is_pipe(bfd) { return Some(bfd); }
-    let (scheme, fid) = crate::fs::scheme_fd::scheme_fd_get(bfd)?;
+    if is_pipe(bfd) {
+        return Some(bfd);
+    }
+    let (scheme, fid) = crate::fs::scheme_fd::scheme_fd_get_fid(bfd)?;
     scheme.pipe_backing_fd(fid)
 }
 
 pub fn pipe_bytes_available(bfd: usize) -> usize {
-    let Some(bfd) = backing_pipe_fd(bfd) else { return 0; };
-    let Some(state) = PIPE_TABLE.lock().get(bfd) else { return 0; };
+    let Some(bfd) = backing_pipe_fd(bfd) else {
+        return 0;
+    };
+    let Some(state) = PIPE_TABLE.lock().get(bfd) else {
+        return 0;
+    };
     let count = state.inner.lock().len;
     count
 }
 
 /// Legacy readiness oracle — called by poll::fd_ready().
 pub fn pipe_poll(user_fd: usize, events: u32) -> u32 {
-    let Some(bfd) = user_pipe_backing(user_fd) else { return POLLNVAL; };
+    let Some(bfd) = user_pipe_backing(user_fd) else {
+        return POLLNVAL;
+    };
 
     let state = match PIPE_TABLE.lock().get(bfd) {
         Some(s) => s,
@@ -347,7 +484,7 @@ pub fn pipe_read(bfd: usize, buf: &mut [u8]) -> isize {
     loop {
         let (got_data, is_eof, nonblock) = {
             let mut inner = state.inner.lock();
-            if !inner.is_empty() {
+            if !inner.is_empty() && !inner.read_reserved {
                 let n = inner.read_bytes(buf);
                 // Space just opened: wake any blocked writer.
                 // Drop lock before waking to avoid lock inversion.
@@ -355,7 +492,11 @@ pub fn pipe_read(bfd: usize, buf: &mut [u8]) -> isize {
                 state.write_wq.wake(POLLOUT);
                 return n as isize;
             }
-            (false, inner.write_open == 0, inner.nonblocking)
+            (
+                false,
+                inner.write_open == 0 && inner.is_empty() && !inner.read_reserved,
+                endpoint_nonblocking(bfd, inner.nonblocking),
+            )
         };
         let _ = got_data;
 
@@ -378,6 +519,10 @@ pub fn pipe_read(bfd: usize, buf: &mut [u8]) -> isize {
 
 /// Write `buf` to the write end of a pipe.
 pub fn pipe_write(bfd: usize, buf: &[u8]) -> isize {
+    pipe_write_with_flags(bfd, buf, false)
+}
+
+pub fn pipe_write_with_flags(bfd: usize, buf: &[u8], force_nonblock: bool) -> isize {
     if buf.is_empty() {
         return 0;
     }
@@ -405,7 +550,7 @@ pub fn pipe_write(bfd: usize, buf: &[u8]) -> isize {
                 if inner.read_open == 0 {
                     // Broken pipe: deliver SIGPIPE, return EPIPE.
                     drop(inner);
-                    crate::proc::signal::send_signal(pid, SIGPIPE as u8);
+                    crate::proc::signal::send_signal(pid, SIGPIPE as i32);
                     return if written == 0 {
                         EPIPE
                     } else {
@@ -415,7 +560,11 @@ pub fn pipe_write(bfd: usize, buf: &[u8]) -> isize {
 
                 let space = inner.space();
                 if space == 0 {
-                    (false, false, inner.nonblocking)
+                    (
+                        false,
+                        false,
+                        force_nonblock || endpoint_nonblocking(bfd, inner.nonblocking),
+                    )
                 } else if atomic {
                     if space >= remaining.len() {
                         inner.write_bytes(remaining);
@@ -427,7 +576,11 @@ pub fn pipe_write(bfd: usize, buf: &[u8]) -> isize {
                         (true, false, false)
                     } else {
                         // Atomic write needs space >= len; block until available.
-                        (false, false, inner.nonblocking)
+                        (
+                            false,
+                            false,
+                            force_nonblock || endpoint_nonblocking(bfd, inner.nonblocking),
+                        )
                     }
                 } else {
                     let chunk = space.min(remaining.len());
@@ -466,6 +619,63 @@ pub fn pipe_write(bfd: usize, buf: &[u8]) -> isize {
     written as isize
 }
 
+/// Reserve the prefix without consuming it. A failed or partial sink consumes
+/// no more than it accepted, and no buffer mutex is held across sink I/O.
+pub fn transfer_to<F>(bfd: usize, max: usize, nonblock: bool, sink: F) -> isize
+where
+    F: FnOnce(&[u8]) -> isize,
+{
+    if bfd & 1 != 0 {
+        return -9;
+    }
+    let Some(state) = PIPE_TABLE.lock().get(bfd) else {
+        return -9;
+    };
+    let cancel = crate::proc::scheduler::task_cancel_token(crate::proc::scheduler::current_pid());
+    let data = loop {
+        let mut inner = state.inner.lock();
+        if !inner.read_reserved && inner.len != 0 {
+            let n = max.min(inner.len).min(PIPE_BUF_SIZE);
+            let mut data = alloc::vec![0; n];
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte = inner.buf[(inner.head + index) % inner.capacity()];
+            }
+            inner.read_reserved = true;
+            break data;
+        }
+        if !inner.read_reserved && inner.write_open == 0 {
+            return 0;
+        }
+        if nonblock || endpoint_nonblocking(bfd, inner.nonblocking) {
+            return EAGAIN;
+        }
+        drop(inner);
+        if state
+            .read_wq
+            .wait(POLLIN | POLLHUP, cancel.as_deref(), None)
+            == WakeReason::Cancelled
+        {
+            return EINTR;
+        }
+    };
+    let result = sink(&data);
+    {
+        let mut inner = state.inner.lock();
+        if result > 0 && result as usize <= data.len() {
+            inner.head = (inner.head + result as usize) % inner.capacity();
+            inner.len -= result as usize;
+        }
+        inner.read_reserved = false;
+    }
+    state.read_wq.wake(POLLIN);
+    state.write_wq.wake(POLLOUT);
+    if result > data.len() as isize {
+        -5
+    } else {
+        result
+    }
+}
+
 /// Called by `PipeScheme::close` when a pipe-end fd closes.
 pub fn sys_close_pipe(bfd: usize) {
     let state = match PIPE_TABLE.lock().get(bfd) {
@@ -495,6 +705,7 @@ pub fn sys_close_pipe(bfd: usize) {
     }
 
     PIPE_TABLE.lock().remove(bfd);
+    END_FLAGS.lock().remove(&bfd);
 }
 
 pub struct PipeScheme {
@@ -529,6 +740,7 @@ impl Scheme for PipeScheme {
         match n {
             n if n >= 0 => Ok(n as usize),
             -4 => Err(SchemeError::Interrupted), // EINTR
+            -11 => Err(SchemeError::WouldBlock),
             _ => Err(SchemeError::Io),
         }
     }
@@ -538,7 +750,8 @@ impl Scheme for PipeScheme {
         match n {
             n if n >= 0 => Ok(n as usize),
             -4 => Err(SchemeError::Interrupted), // EINTR
-            -32 => Err(SchemeError::Other),      // EPIPE
+            -32 => Err(SchemeError::BrokenPipe),
+            -11 => Err(SchemeError::WouldBlock),
             _ => Err(SchemeError::Io),
         }
     }
@@ -625,14 +838,14 @@ pub fn sys_pipe2(pipefd_va: usize, flags: u32) -> isize {
         Err(e) => {
             crate::fs::scheme_fd::scheme_fd_close(scheme_write_bfd);
             return e;
-        }
+        },
     };
     let write_fd = match proc_fd_install_checked(pid, scheme_write_bfd, None, wr_flags, None) {
         Ok(fd) => fd,
         Err(e) => {
             crate::fs::process_fd::proc_fd_close(pid, read_fd);
             return e;
-        }
+        },
     };
 
     // 7. Copy [read_fd, write_fd] to userspace.

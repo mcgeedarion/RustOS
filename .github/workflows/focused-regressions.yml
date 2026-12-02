@@ -21,6 +21,8 @@ jobs:
         with:
           rustflags: ""
           components: rust-src
+      - name: Test build, image-header, and network ABI contracts
+        run: bash scripts/ci/test-build-contracts.sh
       - name: Test portable workspace crates
         run: |
           cargo test --locked -p fs-ext4 -p fs-fat32 -p fs-tmpfs \
@@ -69,3 +71,8 @@ jobs:
               --no-default-features --features userspace_boot
             cargo build --locked --target "$TARGET" "${profile_args[@]}"
           done
+      - name: Validate the linked full UEFI image
+        if: matrix.arch == 'x86_64'
+        env:
+          RUSTOS_EFI_IMAGE: target/${{ matrix.arch }}-unknown-uefi/release/rustos.efi
+        run: bash scripts/ci/test-build-contracts.sh

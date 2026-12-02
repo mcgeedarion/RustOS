@@ -1,8 +1,8 @@
 # RustOS documentation
 
-This documentation describes the source at `08a14f6` on `main`, audited on 2026-11-01. It distinguishes code that exists, code selected by a build profile, executed host checks, and guest behavior that still needs evidence.
+The [source audit](source-audit.md) and module index describe the `08a14f6` snapshot. The subsequent [x86_64 full-build verification](x86_64-full-build.md) records the result after the build-repair checkpoint `2a20874c`.
 
-The default Cargo configuration selects the full subsystem graph, not the minimal kernel. That graph currently fails the audited x86_64 compilation check; the explicit slim profiles have a different scope and must not be used as evidence that full userspace execution works.
+The full x86_64 UEFI kernel now compiles and links in both debug and release profiles. These are full-graph builds, not `boot_minimal` or `userspace_boot` substitutes; they are not evidence of a successful guest boot.
 
 ## Start here
 

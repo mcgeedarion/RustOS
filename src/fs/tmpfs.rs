@@ -44,6 +44,7 @@ enum TmpfsKind {
     Regular { data: Vec<u8> },
     Dir { children: BTreeMap<String, u64> }, // name → ino
     Symlink { target: String },
+    Special { rdev: u64 },
 }
 
 struct TmpfsNode {
@@ -64,6 +65,7 @@ impl TmpfsNode {
             TmpfsKind::Regular { data } => data.len(),
             TmpfsKind::Symlink { target } => target.len(),
             TmpfsKind::Dir { .. } => 0,
+            TmpfsKind::Special { .. } => 0,
         }
     }
     fn is_dir(&self) -> bool {
@@ -685,14 +687,65 @@ pub fn tmpfs_set_times(path: &str, atime_ns: u64, mtime_ns: u64) -> Result<(), i
 /// Materialize a special inode. Device I/O still routes through the device
 /// subsystem; the inode supplies POSIX type/ownership and directory identity.
 pub fn tmpfs_mknod(path: &str, mode: u16) -> Result<(), isize> {
-    tmpfs_create(path)?;
+    tmpfs_mknod_device(path, mode, 0)
+}
+
+pub fn tmpfs_mknod_device(path: &str, mode: u16, rdev: u64) -> Result<(), isize> {
     let mp = resolve_mp(path).ok_or(-2isize)?;
     let sub = subpath(&mp, path);
     let mut mounts = MOUNTS.lock();
     let fs = mounts.get_mut(&mp).ok_or(-2isize)?;
-    let ino = fs.lookup(&sub)?;
-    fs.inodes.get_mut(&ino).ok_or(-2isize)?.mode = mode;
+    if fs.paths.contains_key(&sub) {
+        return Err(-17);
+    }
+    let (parent, name) = TmpfsMount::split(&sub);
+    if name.is_empty() || matches!(name, "." | "..") {
+        return Err(-22);
+    }
+    let parent_ino = fs.lookup(parent)?;
+    if !fs.inodes.get(&parent_ino).ok_or(-2isize)?.is_dir() {
+        return Err(-20);
+    }
+    let kind = match mode & 0o170000 {
+        0o100000 => TmpfsKind::Regular { data: Vec::new() },
+        0o010000 | 0o140000 | 0o020000 | 0o060000 => TmpfsKind::Special { rdev },
+        _ => return Err(-22),
+    };
+    let creds = crate::proc::current_creds();
+    let ino = fs.alloc_ino();
+    let node = TmpfsNode {
+        ino,
+        mode,
+        uid: creds.euid,
+        gid: creds.egid,
+        atime: 0,
+        mtime: 0,
+        ctime: 0,
+        nlink: 1,
+        kind,
+    };
+    fs.inodes.insert(ino, node);
+    fs.paths.insert(sub.clone(), ino);
+    if let Some(TmpfsNode {
+        kind: TmpfsKind::Dir { children },
+        ..
+    }) = fs.inodes.get_mut(&parent_ino)
+    {
+        children.insert(name.to_string(), ino);
+    }
     Ok(())
+}
+
+pub fn tmpfs_rdev(path: &str) -> Result<u64, isize> {
+    let mp = resolve_mp(path).ok_or(-2isize)?;
+    let sub = subpath(&mp, path);
+    let mounts = MOUNTS.lock();
+    let fs = mounts.get(&mp).ok_or(-2isize)?;
+    let node = fs.inodes.get(&fs.lookup(&sub)?).ok_or(-2isize)?;
+    match node.kind {
+        TmpfsKind::Special { rdev } => Ok(rdev),
+        _ => Err(-19),
+    }
 }
 
 /// Return filesystem statistics for a path on a tmpfs mount.

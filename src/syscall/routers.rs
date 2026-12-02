@@ -90,7 +90,9 @@ pub fn dispatch_filesystem(ctx: &SyscallContext) -> Option<isize> {
         )),
         SYS_UNLINKAT => Some(crate::syscall::sys_unlinkat_impl(a as i32, b, c as u32)),
         SYS_RENAMEAT => Some(crate::syscall::sys_renameat_impl(a as i32, b, c as i32, d)),
-        SYS_RENAMEAT2 => Some(crate::syscall::sys_renameat2_impl(a as i32, b, c as i32, d, e as u32)),
+        SYS_RENAMEAT2 => Some(crate::syscall::sys_renameat2_impl(
+            a as i32, b, c as i32, d, e as u32,
+        )),
         SYS_LINKAT => Some(crate::syscall::sys_linkat_impl(
             a as i32, b, c as i32, d, e as i32,
         )),
@@ -116,7 +118,9 @@ pub fn dispatch_filesystem(ctx: &SyscallContext) -> Option<isize> {
             _ => Some(einval()),
         },
         SYS_MEMFD_CREATE => Some(crate::syscall::sys_memfd_create_impl(a, b as u32)),
-        SYS_REMAP_FILE_PAGES => Some(crate::syscall::sys_remap_file_pages_impl(a, b, c as i32, d, e as i32)),
+        SYS_REMAP_FILE_PAGES => Some(crate::syscall::sys_remap_file_pages_impl(
+            a, b, c as i32, d, e as i32,
+        )),
         SYS_POSIX_FADVISE => Some(crate::fs::vfs_extras::sys_posix_fadvise(
             a, b as i64, c as i64, d as i32,
         )),
@@ -158,10 +162,8 @@ pub fn dispatch_filesystem(ctx: &SyscallContext) -> Option<isize> {
         SYS_SOCKET => Some(crate::net::socket::sys_socket(a as u16, b as u16, c as u32)),
         SYS_CONNECT => Some(crate::net::socket::sys_connect(a, b, c as u32)),
         SYS_ACCEPT => Some(crate::net::socket::sys_accept(a, b, c)),
-        SYS_SENDTO => Some(crate::net::socket::sys_sendto(
-            a, b, c, d as i32, e, f as u32,
-        )),
-        SYS_RECVFROM => Some(crate::net::socket::sys_recvfrom(a, b, c, d as i32, e, f)),
+        SYS_SENDTO => Some(crate::net::socket::sys_sendto(a, b, c, d as u32, e, f)),
+        SYS_RECVFROM => Some(crate::net::socket::sys_recvfrom(a, b, c, d as u32, e, f)),
         SYS_SENDMSG => Some(crate::net::socket::sys_sendmsg(a, b, c as u32)),
         SYS_RECVMSG => Some(crate::net::socket::sys_recvmsg(a, b, c as u32)),
         SYS_SHUTDOWN => Some(crate::net::socket::sys_shutdown(a, b as u32)),
@@ -179,7 +181,9 @@ pub fn dispatch_filesystem(ctx: &SyscallContext) -> Option<isize> {
             a, b as u32, c as u32, d, e,
         )),
         SYS_ACCEPT4 => {
-            if d & !(0x800 | 0x80000) != 0 { return Some(einval()); }
+            if d & !(0x800 | 0x80000) != 0 {
+                return Some(einval());
+            }
             let fd = crate::net::socket::sys_accept(a, b, c);
             if fd >= 0 {
                 const SOCK_NONBLOCK: usize = 0x800;
@@ -270,8 +274,12 @@ pub fn dispatch_process(ctx: &SyscallContext) -> Option<isize> {
         // ---------------------------------------------------------------
         SYS_WAIT4 => Some(crate::proc::wait::sys_wait4(a as isize, b, c as i32, d)),
         SYS_WAITID => {
-            if e != 0 { return Some(crate::syscall::errno::enotsup()); }
-            Some(crate::proc::wait::sys_waitid(a as i32, b as i32, c, d as i32))
+            if e != 0 {
+                return Some(crate::syscall::errno::enotsup());
+            }
+            Some(crate::proc::wait::sys_waitid(
+                a as i32, b as i32, c, d as i32,
+            ))
         },
 
         // ---------------------------------------------------------------
@@ -283,12 +291,19 @@ pub fn dispatch_process(ctx: &SyscallContext) -> Option<isize> {
 
         // rt_sigaction: sig, new_act_ptr, old_act_ptr, sigsetsize
         SYS_RT_SIGACTION => {
-            if d != 8 { return Some(einval()); }
+            if d != 8 {
+                return Some(einval());
+            }
             let sig = a as u32;
             let pid = crate::proc::scheduler::current_pid();
             let new_sa = if b != 0 {
-                match read_sigaction_from_user(b) { Some(sa) => Some(sa), None => return Some(efault()) }
-            } else { None };
+                match read_sigaction_from_user(b) {
+                    Some(sa) => Some(sa),
+                    None => return Some(efault()),
+                }
+            } else {
+                None
+            };
             let mut old_sa = crate::proc::signal::SigAction::default();
             let had_old = c != 0;
             let ret = crate::proc::signal::sys_rt_sigaction(
@@ -298,19 +313,25 @@ pub fn dispatch_process(ctx: &SyscallContext) -> Option<isize> {
                 if had_old { Some(&mut old_sa) } else { None },
             );
             if ret == 0 && had_old {
-                if !write_sigaction_to_user(c, &old_sa) { return Some(efault()); }
+                if !write_sigaction_to_user(c, &old_sa) {
+                    return Some(efault());
+                }
             }
             Some(ret)
         },
 
         // rt_sigprocmask: how, new_set_ptr, old_set_ptr, sigsetsize
         SYS_RT_SIGPROCMASK => {
-            if d != 8 { return Some(einval()); }
+            if d != 8 {
+                return Some(einval());
+            }
             let how = a as u32;
             let pid = crate::proc::scheduler::current_pid();
             let new_set: Option<u64> = if b != 0 {
                 let mut s = [0u8; 8];
-                if crate::uaccess::copy_from_user(&mut s, b).is_err() { return Some(efault()); }
+                if crate::uaccess::copy_from_user(&mut s, b).is_err() {
+                    return Some(efault());
+                }
                 Some(u64::from_ne_bytes(s))
             } else {
                 None
@@ -324,17 +345,23 @@ pub fn dispatch_process(ctx: &SyscallContext) -> Option<isize> {
                 pid,
             );
             if ret == 0 && has_old {
-                if crate::uaccess::copy_to_user(c, &old_val.to_ne_bytes()).is_err() { return Some(efault()); }
+                if crate::uaccess::copy_to_user(c, &old_val.to_ne_bytes()).is_err() {
+                    return Some(efault());
+                }
             }
             Some(ret)
         },
 
         // rt_sigpending: set_ptr, sigsetsize
         SYS_RT_SIGPENDING => {
-            if b != 8 { return Some(einval()); }
+            if b != 8 {
+                return Some(einval());
+            }
             let pid = crate::proc::scheduler::current_pid();
             let pending = crate::proc::signal::sys_rt_sigpending(pid);
-            if crate::uaccess::copy_to_user(a, &pending.to_ne_bytes()).is_err() { return Some(efault()); }
+            if crate::uaccess::copy_to_user(a, &pending.to_ne_bytes()).is_err() {
+                return Some(efault());
+            }
             Some(0)
         },
 
@@ -463,9 +490,7 @@ pub fn dispatch_process(ctx: &SyscallContext) -> Option<isize> {
 pub fn dispatch_memory(ctx: &SyscallContext) -> Option<isize> {
     let (a, b, c, d, e, f) = (ctx.a0(), ctx.a1(), ctx.a2(), ctx.a3(), ctx.a4(), ctx.a5());
     match ctx.nr {
-        SYS_MMAP => Some(crate::mm::mmap::sys_mmap(
-            a, b, c as u32, d as u32, e, f,
-        )),
+        SYS_MMAP => Some(crate::mm::mmap::sys_mmap(a, b, c as u32, d as u32, e, f)),
         SYS_MPROTECT => Some(crate::mm::mmap::sys_mprotect(a, b, c as u32)),
         SYS_MUNMAP => Some(crate::mm::mmap::sys_munmap(a, b)),
         SYS_MINCORE => Some(crate::syscall::sys_mincore(a, b, c)),

@@ -46,7 +46,7 @@ cargo xtask check --arch x86_64
 cargo xtask smoke --arch x86_64
 ```
 
-The full smoke command requires init to execute and reap distinct smoke and benchmark children and complete the strict serial protocol. At this revision the audited x86_64 full compilation fails before that runtime contract can be demonstrated; implemented exec/fork code alone is insufficient.
+The x86_64 full kernel [compiles and links in debug and release](x86_64-full-build.md). The separate full smoke command requires init to execute and reap distinct smoke and benchmark children and complete the strict serial protocol; this repair did not run that guest contract.
 
 ## Release-boot semantics
 

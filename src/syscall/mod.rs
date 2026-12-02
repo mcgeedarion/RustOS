@@ -267,13 +267,12 @@ fn copy_mq_attr_from_user(va: usize) -> Option<mq::MqAttr> {
     const SZ: usize = core::mem::size_of::<mq::MqAttr>();
     let mut buf = [0u8; SZ];
     crate::uaccess::copy_from_user(&mut buf, va).ok()?;
-    Some(mq::MqAttr {
-        mq_flags: i64::from_ne_bytes(buf[0..8].try_into().ok()?),
-        mq_maxmsg: i64::from_ne_bytes(buf[8..16].try_into().ok()?),
-        mq_msgsize: i64::from_ne_bytes(buf[16..24].try_into().ok()?),
-        mq_curmsgs: i64::from_ne_bytes(buf[24..32].try_into().ok()?),
-        _pad: [0u8; 16],
-    })
+    let mut attr = mq::MqAttr::default();
+    attr.mq_flags = i64::from_ne_bytes(buf[0..8].try_into().ok()?);
+    attr.mq_maxmsg = i64::from_ne_bytes(buf[8..16].try_into().ok()?);
+    attr.mq_msgsize = i64::from_ne_bytes(buf[16..24].try_into().ok()?);
+    attr.mq_curmsgs = i64::from_ne_bytes(buf[24..32].try_into().ok()?);
+    Some(attr)
 }
 
 fn copy_mq_attr_to_user(va: usize, attr: &mq::MqAttr) -> bool {
@@ -305,7 +304,9 @@ pub fn dispatch_arch(abi: SyscallAbi, nr: usize, args: [usize; 6], saved_rip: u6
     // release the deferred old image before dispatching this request.
     crate::proc::exec::reap_deferred_exec_images_at_syscall();
     if abi == SyscallAbi::X86_64 {
-        return dispatch_with_rip(nr, args[0], args[1], args[2], args[3], args[4], args[5], saved_rip);
+        return dispatch_with_rip(
+            nr, args[0], args[1], args[2], args[3], args[4], args[5], saved_rip,
+        );
     }
     let mapped = match nr {
         // Private kmtest syscall IDs are common across userspace ABIs.
@@ -355,8 +356,13 @@ pub fn dispatch_arch(abi: SyscallAbi, nr: usize, args: [usize; 6], saved_rip: u6
     let canonical_args = if mapped == 57 { [0; 6] } else { args };
     dispatch_with_rip(
         mapped,
-        canonical_args[0], canonical_args[1], canonical_args[2],
-        canonical_args[3], canonical_args[4], canonical_args[5], saved_rip,
+        canonical_args[0],
+        canonical_args[1],
+        canonical_args[2],
+        canonical_args[3],
+        canonical_args[4],
+        canonical_args[5],
+        saved_rip,
     )
 }
 
@@ -502,8 +508,12 @@ pub(crate) fn shmctl_dispatch(shmid: i32, cmd: i32, buf_va: usize) -> isize {
 }
 
 pub(crate) fn semop_dispatch(semid: i32, sops_va: usize, nsops: usize) -> isize {
-    if nsops == 0 { return -22; }
-    if nsops > sem::SEMOPM { return -7; }
+    if nsops == 0 {
+        return -22;
+    }
+    if nsops > sem::SEMOPM {
+        return -7;
+    }
     match copy_sembuf_from_user(sops_va, nsops) {
         Some(ops) => match sem::semop(semid, &ops) {
             Ok(()) => 0,

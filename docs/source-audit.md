@@ -2,6 +2,8 @@
 
 This documentation audit was performed on 2026-11-01 against `main` at `08a14f61030facca4d8f52223f29a6479881eab8`. It changes documentation only and records existing implementation and validation gaps instead of silently repairing kernel code.
 
+The table below is historical. For the later repair, which compiles and links the full x86_64 UEFI kernel in debug and release, see [full-build verification](x86_64-full-build.md). The repair record does not supersede this audit's results for other architectures.
+
 ## Scope and method
 
 - **Inventory**: All 510 tracked Rust, C, and assembly files were enumerated, including 473 Rust files under `src/`. The [source-file index](module-map.md) lists each file and includes workspace crates, userspace, fuzz harnesses, host tests, and build tooling.

@@ -9,6 +9,8 @@ pub mod open_check;
 pub mod ops;
 pub mod perm;
 pub mod rename;
+pub mod special;
+pub mod swap_device;
 pub mod symlink;
 pub mod unlink;
 pub mod uring;
@@ -17,6 +19,7 @@ pub mod uring;
 // descriptor implementation into `fd.rs`.
 pub use fd::*;
 pub use ops::{mkdir, readlink, rename};
+pub use swap_device::{find_swap_device, open_swap_device};
 
 pub fn exists(path: &str) -> bool {
     ops::stat(path).is_ok()
@@ -29,14 +32,20 @@ pub fn dup(fd: usize) -> isize {
 pub fn truncate(fd: usize, len: usize) -> isize {
     let pid = crate::proc::scheduler::current_pid();
     let bfd = crate::fs::process_fd::proc_fd_backing(pid, fd);
-    if bfd < 0 { return bfd; }
-    ops::truncate_fd(bfd as usize, len).map(|_| 0).unwrap_or_else(|e| e)
+    if bfd < 0 {
+        return bfd;
+    }
+    ops::truncate_fd(bfd as usize, len)
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
 }
 
 pub fn fsync(fd: usize) -> isize {
     let pid = crate::proc::scheduler::current_pid();
     let bfd = crate::fs::process_fd::proc_fd_backing(pid, fd);
-    if bfd < 0 { return bfd; }
+    if bfd < 0 {
+        return bfd;
+    }
     fd::flush_fd(bfd as usize, true)
 }
 

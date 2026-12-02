@@ -64,6 +64,11 @@ pub struct TcpConn {
 
     /// When true, bypass Nagle: send immediately regardless of segment size.
     pub nodelay: bool,
+    pub keepalive: bool,
+    pub keepidle_secs: u32,
+    pub last_activity_ns: u64,
+    pub read_closed: bool,
+    pub write_closed: bool,
 }
 
 impl TcpConn {
@@ -86,6 +91,11 @@ impl TcpConn {
             unacked: Vec::new(),
             backlog: VecDeque::new(),
             nodelay: false,
+            keepalive: false,
+            keepidle_secs: 7200,
+            last_activity_ns: crate::time::monotonic_ns(),
+            read_closed: false,
+            write_closed: false,
         }
     }
 }
@@ -244,7 +254,7 @@ pub fn receive(src_ip: u32, pkt: &[u8]) {
 
     if let Some(lidx) = listen_idx {
         if flags & SYN != 0 && flags & ACK == 0 {
-            let isn = crate::rand::rand32();
+            let isn = crate::rand::next_u64() as u32;
 
             let mut nc = TcpConn::new();
             nc.state = TcpState::SynReceived;
@@ -304,6 +314,7 @@ fn process_established(
     let Some(conn) = conns.get_mut(idx).and_then(|c| c.as_mut()) else {
         return;
     };
+    conn.last_activity_ns = crate::time::monotonic_ns();
 
     if flags & RST != 0 {
         conn.state = TcpState::Closed;
@@ -359,7 +370,9 @@ fn process_established(
         TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
     ) {
         if seq == conn.rcv_nxt && !data.is_empty() {
-            conn.rx_buf.extend(data.iter().copied());
+            if !conn.read_closed {
+                conn.rx_buf.extend(data.iter().copied());
+            }
             conn.rcv_nxt = conn.rcv_nxt.wrapping_add(data.len() as u32);
         }
 
@@ -402,7 +415,7 @@ pub fn connect(local_ip: u32, src_port: u16, dst_ip: u32, dst_port: u16) -> u64 
     } else {
         local_ip
     };
-    let isn = crate::rand::rand32();
+    let isn = crate::rand::next_u64() as u32;
 
     let mut c = TcpConn::new();
     c.state = TcpState::SynSent;
@@ -436,6 +449,94 @@ pub fn set_nodelay(idx: u64, enabled: bool) {
     if let Some(Some(c)) = TCP_CONNS.lock().get_mut(idx as usize) {
         c.nodelay = enabled;
     }
+}
+
+/// Return the configured no-delay option for the selected connection.
+pub fn get_nodelay(idx: u64) -> bool {
+    TCP_CONNS
+        .lock()
+        .get(idx as usize)
+        .and_then(Option::as_ref)
+        .is_some_and(|c| c.nodelay)
+}
+
+pub fn set_keepalive(idx: u64, enabled: bool) {
+    if let Some(Some(c)) = TCP_CONNS.lock().get_mut(idx as usize) {
+        c.keepalive = enabled;
+        c.last_activity_ns = crate::time::monotonic_ns();
+    }
+}
+
+pub fn set_keepidle(idx: u64, seconds: u32) {
+    if let Some(Some(c)) = TCP_CONNS.lock().get_mut(idx as usize) {
+        c.keepidle_secs = seconds.max(1);
+    }
+}
+
+/// Half-close the stream without discarding the remaining receive half.
+pub fn shutdown(idx: u64, how: u32) -> isize {
+    if how > 2 {
+        return -22;
+    }
+    let mut conns = TCP_CONNS.lock();
+    let Some(c) = conns.get_mut(idx as usize).and_then(Option::as_mut) else {
+        return -9;
+    };
+    if matches!(
+        c.state,
+        TcpState::Closed | TcpState::Listen | TcpState::SynSent | TcpState::SynReceived
+    ) {
+        return -107;
+    }
+    if how == 0 || how == 2 {
+        c.read_closed = true;
+        c.rx_buf.clear();
+    }
+    let send_fin = how != 0 && !c.write_closed;
+    if send_fin {
+        c.write_closed = true;
+    }
+    drop(conns);
+    if send_fin {
+        flush(idx);
+        close(idx);
+    }
+    0
+}
+
+/// There is no IPv6 TCP listener implementation yet. Valid unicast traffic
+/// receives a closed-port reset instead of being routed into the IPv4 table.
+pub fn receive6(src: &[u8; 16], dst: &[u8; 16], packet: &[u8]) {
+    if packet.len() < TCP_HDR_MIN
+        || src[0] == 0xff
+        || *src == [0; 16]
+        || *dst != crate::net::ipv6::our_ip6()
+        || crate::net::udp::checksum6(src, dst, 6, packet) != 0
+    {
+        return;
+    }
+    let header_len = (packet[12] >> 4) as usize * 4;
+    if header_len < TCP_HDR_MIN || header_len > packet.len() || packet[13] & RST != 0 {
+        return;
+    }
+    let mut reply = [0u8; TCP_HDR_MIN];
+    reply[..2].copy_from_slice(&packet[2..4]);
+    reply[2..4].copy_from_slice(&packet[..2]);
+    reply[12] = 5 << 4;
+    if packet[13] & ACK != 0 {
+        reply[4..8].copy_from_slice(&packet[8..12]);
+        reply[13] = RST;
+    } else {
+        let sequence = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        let advance = (packet.len() - header_len) as u32
+            + u32::from(packet[13] & SYN != 0)
+            + u32::from(packet[13] & FIN != 0);
+        reply[8..12].copy_from_slice(&sequence.wrapping_add(advance).to_be_bytes());
+        reply[13] = RST | ACK;
+    }
+    let checksum = crate::net::udp::checksum6(dst, src, 6, &reply);
+    reply[16..18].copy_from_slice(&checksum.to_be_bytes());
+    crate::net::ipv6::send6(src, 6, &reply);
 }
 
 /// Create a passive listening entry at a specific socket fd.
@@ -558,8 +659,10 @@ pub fn write(idx: u64, data: &[u8]) -> isize {
     let mut conns = TCP_CONNS.lock();
 
     match conns.get_mut(idx as usize).and_then(|c| c.as_mut()) {
-        Some(c) if c.state == TcpState::Established => {
+        Some(c) if c.write_closed => -32,
+        Some(c) if matches!(c.state, TcpState::Established | TcpState::CloseWait) => {
             c.tx_buf.extend(data.iter().copied());
+            c.last_activity_ns = crate::time::monotonic_ns();
             data.len() as isize
         },
         Some(_) => -104,
@@ -573,14 +676,14 @@ pub fn flush(idx: u64) {
     let mut conns = TCP_CONNS.lock();
 
     if let Some(c) = conns.get_mut(idx as usize).and_then(|c| c.as_mut()) {
-        if c.state != TcpState::Established {
+        if !matches!(c.state, TcpState::Established | TcpState::CloseWait) {
             return;
         }
 
         const MSS: usize = 1460;
 
         while !c.tx_buf.is_empty() {
-            let limit = if c.nodelay { c.tx_buf.len() } else { MSS };
+            let limit = c.tx_buf.len().min(MSS);
             let n = limit.min(c.snd_wnd as usize);
 
             if n == 0 {
@@ -613,6 +716,19 @@ pub fn read(idx: u64, buf: &mut [u8]) -> isize {
 
     match conns.get_mut(idx as usize).and_then(|c| c.as_mut()) {
         Some(c) => {
+            if c.read_closed {
+                return 0;
+            }
+            if c.rx_buf.is_empty() && !buf.is_empty() {
+                return if matches!(
+                    c.state,
+                    TcpState::CloseWait | TcpState::Closed | TcpState::TimeWait
+                ) {
+                    0
+                } else {
+                    -11
+                };
+            }
             let n = c.rx_buf.len().min(buf.len());
 
             for (i, b) in c.rx_buf.drain(..n).enumerate() {
@@ -677,15 +793,33 @@ pub fn close(idx: u64) {
 /// Call from a periodic timer interrupt (e.g. every 200 ms).
 pub fn tick_retransmit() {
     let our_ip = ip::our_ip();
-    let conns = TCP_CONNS.lock();
+    let now = crate::time::monotonic_ns();
+    let mut conns = TCP_CONNS.lock();
 
-    for slot in conns.iter() {
-        let Some(c) = slot.as_ref() else {
+    for slot in conns.iter_mut() {
+        let Some(c) = slot.as_mut() else {
             continue;
         };
 
         if c.state != TcpState::Established {
             continue;
+        }
+        if c.keepalive
+            && c.unacked.is_empty()
+            && now.saturating_sub(c.last_activity_ns) >= c.keepidle_secs as u64 * 1_000_000_000
+        {
+            send_segment(
+                our_ip,
+                c.local_port,
+                c.remote_ip,
+                c.remote_port,
+                c.snd_nxt.wrapping_sub(1),
+                c.rcv_nxt,
+                ACK,
+                c.rcv_wnd,
+                &[],
+            );
+            c.last_activity_ns = now;
         }
 
         for (seq, data) in &c.unacked {

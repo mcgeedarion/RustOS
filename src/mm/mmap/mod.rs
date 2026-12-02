@@ -71,15 +71,21 @@ pub const PAGE: usize = 4096;
 
 pub mod anonymous;
 pub mod fault;
+pub mod maintenance;
 pub mod mapping;
 pub mod mm_lock;
 pub mod protection;
 pub mod syscalls;
 pub mod vma;
 
+pub use crate::mm::mlock::{sys_mlock, sys_munlock, sys_munlockall};
 pub use anonymous::{alloc_user_stack, clear_vmas_pub};
 pub use fault::free_address_space;
+pub use maintenance::{sys_madvise, sys_mremap, sys_msync};
 pub use mapping::sys_mmap;
+pub fn sys_mlockall(flags: i32) -> isize {
+    crate::mm::mlock::sys_mlockall(flags as u32)
+}
 pub use mm_lock::{check_rlimit_as, with_mm_write};
 pub use protection::sys_mprotect;
 pub use syscalls::{set_brk_base, set_brk_base_compute, sys_brk, sys_munmap};

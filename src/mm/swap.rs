@@ -80,9 +80,6 @@ pub const MAX_SLOTS: u32 = 4 * 1024 * 1024; // 4 M slots = 16 GiB
 /// LRU clock ring capacity — limits the working set tracked for eviction.
 const LRU_CAPACITY: usize = 65536;
 
-/// Magic written at swap slot 0 (offset 0) as a sanity header.
-const SWAP_MAGIC: u64 = 0x5257_4150_4D41_4743; // b"CGATPMAWS" reversed
-
 /// An allocated slot on a specific swap device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SwapSlot {
@@ -355,21 +352,26 @@ pub fn stats() -> SwapStats {
 /// Returns `Err(-28)` (ENOSPC) if all device slots are full.
 /// Returns `Err(-22)` (EINVAL) if `num_slots < 2`.
 pub fn add_swap_device(ops: SwapOps, num_slots: u32) -> Result<u8, isize> {
-    if num_slots < 2 {
+    if num_slots < 2 || num_slots > MAX_SLOTS {
         return Err(-22);
     }
     let mut tbl = DEV_TABLE.lock();
+    if tbl
+        .devs
+        .iter()
+        .flatten()
+        .any(|device| device.ops.dev_priv == ops.dev_priv)
+    {
+        return Err(-16);
+    }
     if tbl.count >= MAX_SWAP_DEVS {
         return Err(-28);
     } // ENOSPC
     let idx = (0..MAX_SWAP_DEVS)
         .find(|&i| tbl.devs[i].is_none())
         .ok_or(-28isize)?;
-    // Write the magic header at slot 0.
-    let hdr_magic = SWAP_MAGIC.to_le_bytes();
-    unsafe {
-        let _ = (ops.write_page)(ops.dev_priv, 0, hdr_magic.as_ptr());
-    }
+    // Slot zero is reserved. Never overwrite the caller's validated header;
+    // in particular, an eight-byte magic is not a PAGE_SIZE I/O buffer.
     let free = num_slots.saturating_sub(1);
     tbl.devs[idx] = Some(SwapDevice::new(ops, num_slots));
     tbl.count += 1;
@@ -377,17 +379,36 @@ pub fn add_swap_device(ops: SwapOps, num_slots: u32) -> Result<u8, isize> {
     Ok(idx as u8)
 }
 
+pub fn device_index_for(device: u64) -> Option<u8> {
+    DEV_TABLE
+        .lock()
+        .devs
+        .iter()
+        .position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.ops.dev_priv == device)
+        })
+        .map(|index| index as u8)
+}
+
 /// Remove a previously-registered swap device by index.
 ///
 /// Callers must have already drained all pages off the device via
 /// `drain_swap_device` before calling this (i.e. `sys_swapoff` does this).
-/// In-use slots are silently abandoned only if the caller skips the drain.
+/// A device with any in-use slots is rejected, even if a caller skips the drain.
 pub fn remove_swap_device(dev_idx: u8) -> Result<(), isize> {
     let mut tbl = DEV_TABLE.lock();
     let idx = dev_idx as usize;
     if idx >= MAX_SWAP_DEVS || tbl.devs[idx].is_none() {
         return Err(-6);
     } // ENXIO
+    if tbl.devs[idx]
+        .as_ref()
+        .is_some_and(|device| device.free_slots() != device.num_slots.saturating_sub(1))
+    {
+        return Err(-16);
+    }
     let free = tbl.devs[idx].as_ref().map(|d| d.free_slots()).unwrap_or(0);
     tbl.devs[idx] = None;
     tbl.count -= 1;
@@ -697,18 +718,23 @@ pub fn kswapd_tick(max_per_tick: usize) {
 ///
 /// Returns the new device index cast to `isize`, or a negative errno.
 pub fn sys_swapon(path: *const u8, path_len: usize) -> isize {
+    if crate::proc::current_creds().euid != 0 {
+        return -1;
+    }
     // Bounds check: ensure path_len is reasonable before dereferencing
     if path_len > 4096 {
         return -36; // ENAMETOOLONG
     }
     let mut name = alloc::vec![0u8; path_len];
-    if crate::uaccess::copy_from_user(&mut name, path as usize).is_err() { return -14; }
+    if crate::uaccess::copy_from_user(&mut name, path as usize).is_err() {
+        return -14;
+    }
     let (ops, num_slots) = match crate::fs::vfs::open_swap_device(&name) {
         Ok(x) => x,
         Err(e) => return e,
     };
     match add_swap_device(ops, num_slots) {
-        Ok(idx) => idx as isize,
+        Ok(_) => 0,
         Err(e) => e,
     }
 }
@@ -720,12 +746,17 @@ pub fn sys_swapon(path: *const u8, path_len: usize) -> isize {
 /// pointing at the removed device.  Returns `0` on success or a negative
 /// errno.
 pub fn sys_swapoff(path: *const u8, path_len: usize) -> isize {
+    if crate::proc::current_creds().euid != 0 {
+        return -1;
+    }
     // Bounds check: ensure path_len is reasonable before dereferencing
     if path_len > 4096 {
         return -36; // ENAMETOOLONG
     }
     let mut name = alloc::vec![0u8; path_len];
-    if crate::uaccess::copy_from_user(&mut name, path as usize).is_err() { return -14; }
+    if crate::uaccess::copy_from_user(&mut name, path as usize).is_err() {
+        return -14;
+    }
     let dev_idx = match crate::fs::vfs::find_swap_device(&name) {
         Ok(i) => i,
         Err(e) => return e,
@@ -735,7 +766,9 @@ pub fn sys_swapoff(path: *const u8, path_len: usize) -> isize {
     // PTE whose SwapSlot::dev matches dev_idx.  Without this drain, any
     // subsequent fault on those addresses would find the device gone and
     // deliver SIGBUS with no recovery possible.
-    if !drain_swap_device(dev_idx) { return -5; }
+    if !drain_swap_device(dev_idx) {
+        return -5;
+    }
     match remove_swap_device(dev_idx) {
         Ok(()) => 0,
         Err(e) => e,
@@ -771,12 +804,16 @@ fn drain_swap_device(dev_idx: u8) -> bool {
         for vma in vmas {
             for va in (vma.start..vma.end).step_by(PAGE_SIZE) {
                 if let Some(slot) = SwapSlot::decode_pte(<Arch as Paging>::read_pte(cr3, va)) {
-                    if slot.dev == dev_idx { vas.push(va); }
+                    if slot.dev == dev_idx {
+                        vas.push(va);
+                    }
                 }
             }
         }
         for va in vas {
-            if !swapin(pid, va) { return false; }
+            if !swapin(pid, va) {
+                return false;
+            }
         }
     }
     true

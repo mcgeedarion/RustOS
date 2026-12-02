@@ -73,6 +73,10 @@ fn is_cgroupfs_path(path: &str) -> bool {
     path.starts_with("/sys/fs/cgroup")
 }
 
+pub use super::special::{
+    access, create_regular, create_socket_node, device_id, lchown, mknod, truncate_path,
+};
+
 pub fn read_all(path: &str) -> Result<Vec<u8>, isize> {
     if is_cgroupfs_path(path) {
         let fd = crate::fs::cgroupfs::cgroupfs_open(path);
@@ -144,7 +148,9 @@ pub fn write_all(path: &str, data: &[u8]) -> Result<(), isize> {
         FsType::Ext2 => crate::fs::ext2::write_file(&h.subpath, data).map_err(|e| e as isize),
         FsType::Ext4 => {
             crate::fs::ext4_write::truncate(path, 0).map_err(|e| e as isize)?;
-            crate::fs::ext4_write::write(path, data, 0).map(|_| ()).map_err(|e| e as isize)
+            crate::fs::ext4_write::write(path, data, 0)
+                .map(|_| ())
+                .map_err(|e| e as isize)
         },
         FsType::Fat32 => {
             let mp = mount_point_for(&h.subpath, path);
@@ -222,7 +228,8 @@ pub fn pwrite(path: &str, offset: usize, data: &[u8]) -> Result<usize, isize> {
             Ok(data.len())
         },
         FsType::Ext4 => crate::fs::ext4_write::write(path, data, offset as u64)
-            .map(|n| n as usize).map_err(|e| e as isize),
+            .map(|n| n as usize)
+            .map_err(|e| e as isize),
         _ => Err(-38),
     };
     if result.is_ok() {
@@ -239,8 +246,12 @@ pub fn truncate(path: &str, len: usize) -> Result<(), isize> {
     let result = match h.fstype {
         FsType::Btrfs => crate::fs::btrfs::btrfs_truncate(path, len as u64),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_truncate(path, len),
-        FsType::Ext2 => crate::fs::ext2::sys_truncate(&h.subpath, len as u64).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::truncate(path, len as u64).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext2 => {
+            crate::fs::ext2::sys_truncate(&h.subpath, len as u64).map_err(|e| e as isize)
+        },
+        FsType::Ext4 => crate::fs::ext4_write::truncate(path, len as u64)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Fat32 => {
             let mp = mount_point_for(&h.subpath, path);
             let mut f = crate::fs::fat32::fat_open(&mp, &h.subpath)?;
@@ -273,7 +284,9 @@ pub fn create(path: &str) -> Result<(), isize> {
     let result = match h.fstype {
         FsType::Btrfs => crate::fs::btrfs::btrfs_create(path),
         FsType::Ext2 => crate::fs::ext2::create_file(&h.subpath, 0o666).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::create(path, 0o666).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::create(path, 0o666)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Fat32 => {
             let mp = mount_point_for(&h.subpath, path);
             crate::fs::fat32::fat_creat(&mp, &h.subpath).map(|_| ())
@@ -323,8 +336,12 @@ pub fn link(existing: &str, new_path: &str) -> Result<(), isize> {
     let result = match h_e.fstype {
         FsType::Btrfs => crate::fs::btrfs::btrfs_link(&src, new_path),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_link(&src, new_path),
-        FsType::Ext2 => crate::fs::ext2::sys_link(&h_e.subpath, &h_n.subpath).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::link(&src, new_path).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext2 => {
+            crate::fs::ext2::sys_link(&h_e.subpath, &h_n.subpath).map_err(|e| e as isize)
+        },
+        FsType::Ext4 => crate::fs::ext4_write::link(&src, new_path)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Overlayfs => {
             let om = overlay_mount(&h_e)?;
             crate::fs::overlayfs::link(&om, &h_e.subpath, &h_n.subpath)
@@ -350,7 +367,9 @@ pub fn mkdir(path: &str) -> Result<(), isize> {
     let result = match h.fstype {
         FsType::Btrfs => crate::fs::btrfs::btrfs_mkdir(path),
         FsType::Ext2 => crate::fs::ext2::sys_mkdir(&h.subpath, 0o755).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::mkdir(path, 0o755).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::mkdir(path, 0o755)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::ExFat => crate::fs::exfat::mkdir(&h.subpath),
         FsType::Fat32 => {
             let mp = mount_point_for(&h.subpath, path);
@@ -384,7 +403,9 @@ pub fn rmdir(path: &str) -> Result<(), isize> {
         FsType::Btrfs => crate::fs::btrfs::btrfs_rmdir(path),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_rmdir(path),
         FsType::Ext2 => crate::fs::ext2::sys_rmdir(&h.subpath).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::rmdir(path).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::rmdir(path)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Fat32 => {
             let mp = mount_point_for(&h.subpath, path);
             let mut mounts = crate::fs::fat32::FAT_MOUNTS.lock();
@@ -442,7 +463,9 @@ pub fn unlink(path: &str) -> Result<(), isize> {
     let result = match h.fstype {
         FsType::Btrfs => crate::fs::btrfs::btrfs_unlink(&resolved),
         FsType::Ext2 => crate::fs::ext2::sys_unlink(&h.subpath).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::unlink(&resolved).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::unlink(&resolved)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Fat32 => {
             let mp = mount_point_for(&h.subpath, &resolved);
             let mut mounts = crate::fs::fat32::FAT_MOUNTS.lock();
@@ -512,8 +535,12 @@ pub fn rename_with_flags(old: &str, new: &str, flags: u32) -> Result<(), isize> 
     let result = match h_o.fstype {
         FsType::Btrfs => crate::fs::btrfs::btrfs_rename(&old_r, &new_r),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_rename(&old_r, &new_r),
-        FsType::Ext2 => crate::fs::ext2::sys_rename(&h_o.subpath, &h_n.subpath).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::rename(&old_r, &new_r).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext2 => {
+            crate::fs::ext2::sys_rename(&h_o.subpath, &h_n.subpath).map_err(|e| e as isize)
+        },
+        FsType::Ext4 => crate::fs::ext4_write::rename(&old_r, &new_r)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Overlayfs => {
             let om = overlay_mount(&h_o)?;
             crate::fs::overlayfs::rename(&om, &h_o.subpath, &h_n.subpath)
@@ -643,17 +670,29 @@ fn stat_impl(path: &str, lstat: bool) -> Result<KStat, isize> {
         FsType::Sysfs => crate::fs::sysfs::stat(&h.subpath),
         FsType::ExFat | FsType::Ntfs | FsType::Cdfs => {
             let (size, is_dir) = match h.fstype {
-                FsType::ExFat => (crate::fs::exfat::file_size(&h.subpath),
-                    crate::fs::exfat::read_dir(&h.subpath).is_ok()),
-                FsType::Ntfs => (crate::fs::ntfs::file_size(&h.subpath),
-                    crate::fs::ntfs::read_dir(&h.subpath).is_ok()),
-                _ => (crate::fs::cdfs::file_size(&h.subpath),
-                    crate::fs::cdfs::read_dir(&h.subpath).is_ok()),
+                FsType::ExFat => (
+                    crate::fs::exfat::file_size(&h.subpath),
+                    crate::fs::exfat::read_dir(&h.subpath).is_ok(),
+                ),
+                FsType::Ntfs => (
+                    crate::fs::ntfs::file_size(&h.subpath),
+                    crate::fs::ntfs::read_dir(&h.subpath).is_ok(),
+                ),
+                _ => (
+                    crate::fs::cdfs::file_size(&h.subpath),
+                    crate::fs::cdfs::read_dir(&h.subpath).is_ok(),
+                ),
             };
             let size = if is_dir { 0 } else { size? };
-            Ok(KStat { mode: if is_dir { 0o040555 } else { 0o100444 },
-                size, is_dir, nlink: 1, blksize: 4096, blocks: size.div_ceil(512),
-                ..KStat::default() })
+            Ok(KStat {
+                mode: if is_dir { 0o040555 } else { 0o100444 },
+                size,
+                is_dir,
+                nlink: 1,
+                blksize: 4096,
+                blocks: size.div_ceil(512),
+                ..KStat::default()
+            })
         },
         FsType::Cgroupfs => unreachable!(),
     };
@@ -695,7 +734,9 @@ pub fn utimens(path: &str, atime_ns: u64, mtime_ns: u64) -> Result<(), isize> {
             crate::fs::tmpfs::tmpfs_set_times(&upper_path, atime_ns, mtime_ns)
         },
         FsType::Devfs | FsType::Procfs | FsType::Sysfs => Ok(()),
-        FsType::Ext4 => crate::fs::ext4_write::utimens(path, atime_ns, mtime_ns).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::utimens(path, atime_ns, mtime_ns)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::ExFat | FsType::Ntfs | FsType::Cdfs => Err(-95),
         FsType::Cgroupfs => Ok(()),
     };
@@ -830,7 +871,11 @@ pub fn readdir(path: &str) -> Result<Vec<DirEntry>, isize> {
                     name: e.name,
                     ino: e.inode as u64,
                     is_dir: e.file_type == 2,
-                    mode: match e.file_type { 2 => 0o040755, 7 => 0o120777, _ => 0o100644 },
+                    mode: match e.file_type {
+                        2 => 0o040755,
+                        7 => 0o120777,
+                        _ => 0o100644,
+                    },
                     size: 0,
                 })
                 .collect())
@@ -853,7 +898,9 @@ pub fn readdir(path: &str) -> Result<Vec<DirEntry>, isize> {
             let fs_map = crate::fs::fat32::FAT_MOUNTS.lock();
             let fs = fs_map.get(&mp).ok_or(-2isize)?;
             let dir = fs.walk(&h.subpath)?;
-            if !dir.is_dir() { return Err(-20); }
+            if !dir.is_dir() {
+                return Err(-20);
+            }
             let entries = fs.read_dir(dir.cluster)?;
             Ok(entries
                 .into_iter()
@@ -890,9 +937,16 @@ pub fn readdir(path: &str) -> Result<Vec<DirEntry>, isize> {
                 FsType::Ntfs => crate::fs::ntfs::read_dir(&h.subpath),
                 _ => crate::fs::cdfs::read_dir(&h.subpath),
             }?;
-            Ok(entries.into_iter().map(|(name, is_dir)| DirEntry {
-                name, ino: 0, is_dir, mode: if is_dir { 0o040555 } else { 0o100444 }, size: 0,
-            }).collect())
+            Ok(entries
+                .into_iter()
+                .map(|(name, is_dir)| DirEntry {
+                    name,
+                    ino: 0,
+                    is_dir,
+                    mode: if is_dir { 0o040555 } else { 0o100444 },
+                    size: 0,
+                })
+                .collect())
         },
         FsType::Cgroupfs => unreachable!(),
     }
@@ -907,7 +961,9 @@ pub fn symlink(target: &str, link_path: &str) -> Result<(), isize> {
         FsType::Btrfs => crate::fs::btrfs::btrfs_symlink(target, link_path),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_symlink(target, link_path),
         FsType::Ext2 => crate::fs::ext2::sys_symlink(target, &h.subpath).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::symlink(target, link_path).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::symlink(target, link_path)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Overlayfs => {
             let om = overlay_mount(&h)?;
             crate::fs::overlayfs::symlink(&om, target, &h.subpath)
@@ -946,7 +1002,9 @@ pub fn chmod(path: &str, mode: u16) -> Result<(), isize> {
         FsType::Btrfs => crate::fs::btrfs::btrfs_chmod(path, mode as u32),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_chmod(path, mode),
         FsType::Ext2 => crate::fs::ext2::sys_chmod(&h.subpath, mode).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::chmod(path, mode).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::chmod(path, mode)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Overlayfs => {
             let om = overlay_mount(&h)?;
             crate::fs::overlayfs::copy_up_if_needed(&om, &h.subpath)?;
@@ -970,7 +1028,9 @@ pub fn chown(path: &str, uid: u32, gid: u32) -> Result<(), isize> {
         FsType::Btrfs => crate::fs::btrfs::btrfs_chown(path, uid, gid),
         FsType::Tmpfs => crate::fs::tmpfs::tmpfs_chown(path, uid, gid),
         FsType::Ext2 => crate::fs::ext2::sys_chown(&h.subpath, uid, gid).map_err(|e| e as isize),
-        FsType::Ext4 => crate::fs::ext4_write::chown(path, uid, gid).map(|_| ()).map_err(|e| e as isize),
+        FsType::Ext4 => crate::fs::ext4_write::chown(path, uid, gid)
+            .map(|_| ())
+            .map_err(|e| e as isize),
         FsType::Overlayfs => {
             let om = overlay_mount(&h)?;
             crate::fs::overlayfs::copy_up_if_needed(&om, &h.subpath)?;

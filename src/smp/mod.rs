@@ -80,6 +80,9 @@ pub fn register_cpu_typed(hw_id: u32, node: u32, is_bsp: bool, core_type: CoreTy
 
 /// Returns the CpuInfo for logical cpu_id.
 pub fn cpu_info(cpu_id: u32) -> Option<&'static CpuInfo> {
+    if cpu_id as usize >= MAX_CPUS {
+        return None;
+    }
     unsafe { CPU_TABLE[cpu_id as usize].as_ref() }
 }
 
@@ -132,11 +135,7 @@ pub fn init() {
             apic::start_all_aps();
             // Ungate APs.
             AP_GO.store(true, Ordering::Release);
-            // Spin until all APs report online.
-            while ONLINE_CPUS.load(Ordering::Acquire) < total {
-                core::hint::spin_loop();
-            }
-            log::info!("smp: all {} CPUs online", total);
+            log::info!("smp: {} of {} CPUs online", num_online_cpus(), total);
         } else {
             AP_GO.store(true, Ordering::Release);
             log::info!("smp: uniprocessor mode");
@@ -172,6 +171,8 @@ fn enter_ap(cpu_id: u32) -> ! {
     }
 
     ap_online();
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::apic::mark_ap_ready(cpu_id);
 
     // Wait for BSP to finish all global init.
     while !AP_GO.load(Ordering::Acquire) {

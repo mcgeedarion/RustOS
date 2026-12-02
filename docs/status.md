@@ -1,15 +1,15 @@
 # Subsystem status
 
-This is the source-state summary for `08a14f6`, audited on 2026-11-01. “Implemented source” means an implementation is present; it does not mean the full kernel compiles or that an emulator or hardware test passed.
+The subsystem matrix is a historical summary for `08a14f6`, audited on 2026-11-01. The x86_64 build status below is updated for the repair following `2a20874c`; other architecture and runtime claims have not been revalidated here.
 
 ## Build and execution status
 
-- **Full kernel**: Cargo defaults select `full_kernel -> uefi_boot` with neither slim flag active. The audited x86_64 UEFI check fails in the existing source, including the conflicting `net::socket` module candidates.
+- **Full kernel**: The [x86_64 full-build verification](x86_64-full-build.md) passes in both debug and release, producing a linked UEFI application. Neither slim-profile flag was enabled.
 - **Minimal boot**: `boot_minimal` selects firmware handoff, early console, BootInfo reporting, and an idle loop. Its success sentinel is not userspace or full-subsystem coverage.
 - **Init-image diagnostics**: `userspace_boot` locates `/init` and validates ELF metadata. It deliberately prints `USERSPACE_BOOT_UNSUPPORTED` instead of entering userspace.
 - **Validation evidence**: Host checks, compilation, and runtime are reported separately in [the audit results](source-audit.md). No full-kernel QEMU success or hardware support claim is established by this documentation refresh.
 
-## Source implementation matrix
+## Historical source implementation matrix
 
 | Area | Present in the source | Important boundary |
 | --- | --- | --- |

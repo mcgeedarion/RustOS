@@ -304,6 +304,9 @@ pub fn receive6(frame: &[u8]) {
 /// must ensure `payload` fits within the path MTU (typically 1280 bytes for
 /// link-local).
 pub fn send6(dst: &Addr6, next_header: u8, payload: &[u8]) {
+    if payload.len() > u16::MAX as usize {
+        return;
+    }
     let src = our_ip6();
     if src == UNSPECIFIED6 {
         // No IPv6 address configured — drop silently.
@@ -315,11 +318,7 @@ pub fn send6(dst: &Addr6, next_header: u8, payload: &[u8]) {
 
     // Version=6, TC=0, Flow=next_flow()
     let flow = next_flow();
-    hdr[0] = 0x60 | ((flow >> 16) as u8 & 0x0F);
-    hdr[1] = (flow >> 8) as u8;
-    hdr[2] = flow as u8;
-    // Traffic class sits in bits [11:4] of the first 4 bytes — left as 0.
-    hdr[3] = 0;
+    hdr[..4].copy_from_slice(&(0x6000_0000u32 | (flow & 0x000f_ffff)).to_be_bytes());
     // Payload length
     hdr[4] = (payload_len >> 8) as u8;
     hdr[5] = payload_len as u8;

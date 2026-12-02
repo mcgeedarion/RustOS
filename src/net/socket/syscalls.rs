@@ -122,6 +122,15 @@ pub fn socket_dup(_fd: usize) {}
 pub fn socket_close(fd: usize) {
     let mut sockets = SOCKETS.lock();
     if let Some(Some(sock)) = sockets.get_mut(fd) {
+        if sock.kind == super::types::SOCK_DGRAM {
+            match sock.local.as_ref() {
+                Some(
+                    super::types::SockAddr::V4 { port, .. }
+                    | super::types::SockAddr::V6 { port, .. },
+                ) => crate::net::udp::unregister_port(*port),
+                _ => {},
+            }
+        }
         if let Some(conn) = sock.unix_conn.take() {
             conn.close_tx();
         }

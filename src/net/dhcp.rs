@@ -94,6 +94,11 @@ pub fn leased_gateway() -> u32 {
     LEASE.lock().map(|l| l.gateway).unwrap_or(0)
 }
 
+/// DNS server advertised in the active lease, or zero when unavailable.
+pub fn leased_dns() -> u32 {
+    LEASE.lock().map(|l| l.dns).unwrap_or(0)
+}
+
 /// Returns the subnet mask from the current lease, or 0xFFFFFF00.
 pub fn leased_mask() -> u32 {
     LEASE.lock().map(|l| l.mask).unwrap_or(0xFFFF_FF00)
@@ -254,7 +259,7 @@ fn wait_for(expected_type: u8, xid: u32, timeout_ms: u64) -> Option<InboundMsg> 
         if crate::time::monotonic_ms() >= deadline {
             return None;
         }
-        crate::proc::scheduler::yield_now();
+        crate::proc::scheduler::yield_cpu();
     }
 }
 

@@ -21,7 +21,7 @@ pub mod unix;
 /// Re-export the UDP demux entry point at the socket-module path so
 /// callers can write `crate::net::socket::demux_udp(…)` without going
 /// through `udp::`.
-pub use udp::demux_udp;
+pub use udp::{demux_udp, sys_recvfrom, sys_sendto};
 
 pub use types::{
     SockAddr, Socket, SocketState, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP,

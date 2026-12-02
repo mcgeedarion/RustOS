@@ -1,24 +1,23 @@
-//! sys_splice: zero-copy pipe-to-pipe / pipe-to-fd / fd-to-pipe transfer.
-//!
-//! Implements the full splice(2) contract:
-//!   - fd_in xor fd_out must be a pipe
-//!   - non-pipe end uses pread/pwrite so the file offset advances correctly (or stays fixed if the
-//!     caller supplied a non-NULL off_in/off_out)
-//!   - flags: SPLICE_F_NONBLOCK honoured (returns EAGAIN instead of spinning)
-//!   - SPLICE_F_MORE / SPLICE_F_MOVE are accepted but ignored (hint only)
+//! Bounded copy-based splice. A pipe prefix is consumed only after its sink
+//! accepts it; this is not a claim of zero-copy or universal descriptor support.
+use crate::fs::{pipe, process_fd, vfs};
 
-extern crate alloc;
-use alloc::vec::Vec;
+fn offset(va: usize) -> Result<Option<i64>, isize> {
+    if va == 0 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; 8];
+    crate::uaccess::copy_from_user(&mut bytes, va).map_err(|_| -14isize)?;
+    if !crate::uaccess::validate_user_ptr(va, 8) {
+        return Err(-14);
+    }
+    let value = i64::from_ne_bytes(bytes);
+    if value < 0 {
+        return Err(-22);
+    }
+    Ok(Some(value))
+}
 
-const SPLICE_F_MOVE: u32 = 1;
-const SPLICE_F_NONBLOCK: u32 = 2;
-const SPLICE_F_MORE: u32 = 4;
-const SPLICE_F_GIFT: u32 = 8;
-
-/// splice(fd_in, off_in, fd_out, off_out, len, flags)
-///
-/// `off_in_va` / `off_out_va` are user-VA pointers to loff_t (i64);
-/// pass 0 to use/advance the fd's current file offset.
 pub fn sys_splice(
     fd_in: usize,
     off_in_va: usize,
@@ -27,100 +26,108 @@ pub fn sys_splice(
     len: usize,
     flags: u32,
 ) -> isize {
+    if flags & !7 != 0 {
+        return -22;
+    }
     if len == 0 {
         return 0;
     }
-    let nonblock = flags & SPLICE_F_NONBLOCK != 0;
-
-    let in_is_pipe = crate::fs::pipe::is_pipe_fd(fd_in);
-    let out_is_pipe = crate::fs::pipe::is_pipe_fd(fd_out);
-
-    // At least one end must be a pipe.
-    if !in_is_pipe && !out_is_pipe {
-        return -22;
-    } // EINVAL
-
-    // Read optional user-supplied offsets.
-    let off_in: Option<i64> = read_loff(off_in_va);
-    let off_out: Option<i64> = read_loff(off_out_va);
-
-    // Clamp transfer to a sane maximum (16 MiB) to avoid unbounded loops.
-    let len = len.min(16 * 1024 * 1024);
-
-    if in_is_pipe && out_is_pipe {
-        return splice_pipe_to_pipe(fd_in, fd_out, len, nonblock);
+    let pid = crate::proc::scheduler::current_pid();
+    // Owned snapshots pin both backing objects until the operation completes.
+    let Some(input) = process_fd::proc_fd_get(pid, fd_in) else {
+        return -9;
+    };
+    let Some(output) = process_fd::proc_fd_get(pid, fd_out) else {
+        return -9;
+    };
+    if input.fl_flags & 3 == 1 || output.fl_flags & 3 == 0 {
+        return -9;
     }
-
-    if !in_is_pipe && out_is_pipe {
-        let offset = off_in.unwrap_or_else(|| current_offset(fd_in));
-        let mut buf = alloc::vec![0u8; len];
-        let n = crate::fs::vfs::pread_buf(fd_in, &mut buf, offset);
-        if n <= 0 {
-            return if nonblock && n == -11 { -11 } else { n };
+    let in_pipe = pipe::backing_pipe_fd(input.backing_fd);
+    let out_pipe = pipe::backing_pipe_fd(output.backing_fd);
+    if in_pipe.is_none() && out_pipe.is_none() {
+        return -22;
+    }
+    if (in_pipe.is_some() && off_in_va != 0) || (out_pipe.is_some() && off_out_va != 0) {
+        return -29;
+    }
+    if let (Some(a), Some(b)) = (in_pipe, out_pipe) {
+        if a & !1 == b & !1 {
+            return -22;
         }
-        let written = crate::fs::pipe::pipe_write_kernel(fd_out, &buf[..n as usize]);
-        if written > 0 {
-            let new_off = offset + written as i64;
-            if off_in_va != 0 {
-                write_loff(off_in_va, new_off);
-            } else {
-                advance_offset(fd_in, written as i64);
+    }
+    let in_offset = match offset(off_in_va) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let out_offset = match offset(off_out_va) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let nonblock = flags & 2 != 0;
+    let limit = len.min(pipe::PIPE_BUF_SIZE);
+    if let Some(source) = in_pipe {
+        if let Some(sink) = out_pipe {
+            return pipe::transfer_to(source, limit, nonblock, |data| {
+                pipe::pipe_write_with_flags(sink, data, nonblock)
+            });
+        }
+        if !vfs::is_raw_fd(output.backing_fd) {
+            return -22;
+        }
+        let current = match out_offset {
+            Some(value) => value,
+            None => {
+                let value = vfs::seek_raw(output.backing_fd, 0, vfs::SEEK_CUR);
+                if value < 0 {
+                    return value;
+                }
+                value as i64
+            },
+        };
+        let result = pipe::transfer_to(source, limit, nonblock, |data| {
+            vfs::pwrite_buf(output.backing_fd, data, current)
+        });
+        if result > 0 {
+            let Some(next) = current.checked_add(result as i64) else {
+                return -75;
+            };
+            if off_out_va == 0 {
+                let _ = vfs::seek_raw(output.backing_fd, next, vfs::SEEK_SET);
+            } else if crate::uaccess::copy_to_user(off_out_va, &next.to_ne_bytes()).is_err() {
+                return -14;
             }
         }
-        return written;
+        return result;
     }
-
-    // in_is_pipe && !out_is_pipe
-    let data = crate::fs::pipe::pipe_read_kernel(fd_in, len, nonblock);
-    if data.is_empty() {
-        return if nonblock { -11 } else { 0 }; // EAGAIN or EOF
+    if !vfs::is_raw_fd(input.backing_fd) {
+        return -22;
     }
-    let offset = off_out.unwrap_or_else(|| current_offset(fd_out));
-    let written = crate::fs::vfs::pwrite_buf(fd_out, &data, offset);
-    if written > 0 {
-        let new_off = offset + written as i64;
-        if off_out_va != 0 {
-            write_loff(off_out_va, new_off);
-        } else {
-            advance_offset(fd_out, written as i64);
+    let current = match in_offset {
+        Some(value) => value,
+        None => {
+            let value = vfs::seek_raw(input.backing_fd, 0, vfs::SEEK_CUR);
+            if value < 0 {
+                return value;
+            }
+            value as i64
+        },
+    };
+    let mut data = alloc::vec![0u8; limit];
+    let count = vfs::pread_buf(input.backing_fd, &mut data, current);
+    if count <= 0 {
+        return count;
+    }
+    let result = pipe::pipe_write_with_flags(out_pipe.unwrap(), &data[..count as usize], nonblock);
+    if result > 0 {
+        let Some(next) = current.checked_add(result as i64) else {
+            return -75;
+        };
+        if off_in_va == 0 {
+            let _ = vfs::seek_raw(input.backing_fd, next, vfs::SEEK_SET);
+        } else if crate::uaccess::copy_to_user(off_in_va, &next.to_ne_bytes()).is_err() {
+            return -14;
         }
     }
-    written
-}
-
-fn read_loff(va: usize) -> Option<i64> {
-    if va == 0 {
-        return None;
-    }
-    let mut buf = [0u8; 8];
-    crate::uaccess::copy_from_user(&mut buf, va).ok()?;
-    Some(i64::from_ne_bytes(buf))
-}
-
-fn write_loff(va: usize, val: i64) {
-    if va != 0 {
-        let _ = crate::uaccess::copy_to_user(va, &val.to_ne_bytes());
-    }
-}
-
-fn current_offset(fd: usize) -> i64 {
-    let r = crate::fs::vfs::seek(fd, 0, crate::fs::vfs::SEEK_CUR);
-    if r < 0 {
-        0
-    } else {
-        r as i64
-    }
-}
-
-fn advance_offset(fd: usize, delta: i64) {
-    let cur = current_offset(fd);
-    let _ = crate::fs::vfs::seek(fd, cur + delta, crate::fs::vfs::SEEK_SET);
-}
-
-fn splice_pipe_to_pipe(fd_in: usize, fd_out: usize, len: usize, nonblock: bool) -> isize {
-    let data = crate::fs::pipe::pipe_read_kernel(fd_in, len, nonblock);
-    if data.is_empty() {
-        return if nonblock { -11 } else { 0 };
-    }
-    crate::fs::pipe::pipe_write_kernel(fd_out, &data)
+    result
 }

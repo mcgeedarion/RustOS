@@ -66,6 +66,7 @@ pub struct Socket {
     pub tcp_id: Option<u64>,
     /// UDP receive queue
     pub udp_rx: VecDeque<(u32, u16, alloc::vec::Vec<u8>)>,
+    pub udp_rx6: VecDeque<([u8; 16], u16, alloc::vec::Vec<u8>)>,
     pub nonblock: bool,
     pub reuse_addr: bool,
     pub keepalive: bool,

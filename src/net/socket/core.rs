@@ -26,6 +26,7 @@ pub fn new_socket(domain: u16, kind: u16, protocol: u32) -> Socket {
         peer: None,
         tcp_id: None,
         udp_rx: alloc::collections::VecDeque::new(),
+        udp_rx6: alloc::collections::VecDeque::new(),
         nonblock: false,
         reuse_addr: false,
         keepalive: false,
@@ -213,10 +214,12 @@ pub fn sys_getsockname(fd: usize, addr_va: usize, addrlen_va: usize) -> isize {
     let Some(Some(s)) = sockets.get(fd) else {
         return -9;
     };
-    match &s.local {
+    // Snapshot an owned address before user copies can fault or schedule.
+    let address = s.local.clone();
+    drop(sockets);
+    match address {
         Some(SockAddr::V4 { ip, port }) => {
-            drop(sockets);
-            if !write_sockaddr_in(addr_va, *ip, *port) {
+            if !write_sockaddr_in(addr_va, ip, port) {
                 return -14;
             }
             if addrlen_va != 0 {
@@ -232,8 +235,7 @@ pub fn sys_getsockname(fd: usize, addr_va: usize, addrlen_va: usize) -> isize {
             flowinfo,
             scope_id,
         }) => {
-            drop(sockets);
-            if !write_sockaddr_in6(addr_va, ip, *port, *flowinfo, *scope_id) {
+            if !write_sockaddr_in6(addr_va, &ip, port, flowinfo, scope_id) {
                 return -14;
             }
             if addrlen_va != 0 {
@@ -253,10 +255,13 @@ pub fn sys_getpeername(fd: usize, addr_va: usize, addrlen_va: usize) -> isize {
     let Some(Some(s)) = sockets.get(fd) else {
         return -9;
     };
-    match &s.peer {
+    let address = s.peer.clone();
+    drop(sockets);
+    match address {
         Some(SockAddr::V4 { ip, port }) => {
-            drop(sockets);
-            write_sockaddr_in(addr_va, *ip, *port);
+            if !write_sockaddr_in(addr_va, ip, port) {
+                return -14;
+            }
             if addrlen_va != 0 {
                 let sz: u32 = 16;
                 if copy_to_user(addrlen_va, &sz.to_ne_bytes()).is_err() {
@@ -270,8 +275,9 @@ pub fn sys_getpeername(fd: usize, addr_va: usize, addrlen_va: usize) -> isize {
             flowinfo,
             scope_id,
         }) => {
-            drop(sockets);
-            write_sockaddr_in6(addr_va, ip, *port, *flowinfo, *scope_id);
+            if !write_sockaddr_in6(addr_va, &ip, port, flowinfo, scope_id) {
+                return -14;
+            }
             if addrlen_va != 0 {
                 let sz: u32 = 28;
                 if copy_to_user(addrlen_va, &sz.to_ne_bytes()).is_err() {
@@ -279,7 +285,7 @@ pub fn sys_getpeername(fd: usize, addr_va: usize, addrlen_va: usize) -> isize {
                 }
             }
         },
-        _ => {},
+        _ => return -107, // ENOTCONN
     }
     0
 }

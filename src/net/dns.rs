@@ -190,7 +190,6 @@ fn build_query(txid: u16, name: &str, qtype: u16) -> Vec<u8> {
     // Header (12 bytes)
     pkt.extend_from_slice(&txid.to_be_bytes()); // ID
     pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // QR=0 OPCODE=0 RD=1
-    pkt.extend_from_slice(&0x0000u16.to_be_bytes()); // RCODE etc
     pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
     pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
     pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
@@ -251,7 +250,10 @@ fn parse_response(pkt: &[u8], qtype: u16) -> ParseResult {
 
     // Skip question section.
     for _ in 0..qdcount {
-        pos = skip_name(pkt, pos)?;
+        let Some(next) = skip_name(pkt, pos) else {
+            return ParseResult::Fail;
+        };
+        pos = next;
         pos += 4; // QTYPE + QCLASS
         if pos > pkt.len() {
             return ParseResult::Fail;
@@ -260,7 +262,10 @@ fn parse_response(pkt: &[u8], qtype: u16) -> ParseResult {
 
     // Parse answer section.
     for _ in 0..ancount {
-        pos = skip_name(pkt, pos)?;
+        let Some(next) = skip_name(pkt, pos) else {
+            return ParseResult::Fail;
+        };
+        pos = next;
         if pos + 10 > pkt.len() {
             return ParseResult::Fail;
         }
@@ -323,7 +328,10 @@ fn skip_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
         }
         if (len & 0xC0) == 0xC0 {
             // Pointer: 2-byte offset, done.
-            return Some(pos + 2);
+            return (pos + 1 < pkt.len()).then_some(pos + 2);
+        }
+        if len & 0xC0 != 0 {
+            return None;
         }
         pos += 1 + len as usize;
     }
@@ -357,6 +365,9 @@ fn decode_name(pkt: &[u8], start: usize) -> Option<String> {
             continue;
         }
         let label_len = len as usize;
+        if len & 0xC0 != 0 {
+            return None;
+        }
         pos += 1;
         if pos + label_len > pkt.len() {
             return None;
@@ -365,6 +376,9 @@ fn decode_name(pkt: &[u8], start: usize) -> Option<String> {
             out.push('.');
         }
         out.push_str(core::str::from_utf8(&pkt[pos..pos + label_len]).ok()?);
+        if out.len() > 253 {
+            return None;
+        }
         pos += label_len;
     }
     Some(out)
@@ -384,13 +398,13 @@ fn wait_reply(txid: u16, timeout_ms: u64) -> Option<Vec<u8>> {
         if crate::time::monotonic_ms() >= deadline {
             return None;
         }
-        crate::proc::scheduler::yield_now();
+        crate::proc::scheduler::yield_cpu();
     }
 }
 
 /// Called by the UDP demux when a reply arrives on a DNS ephemeral port.
 pub fn receive(_src_ip: u32, data: &[u8]) {
-    if data.len() < 12 {
+    if data.len() < 12 || data.len() > 4096 {
         return;
     }
     let txid = u16::from_be_bytes([data[0], data[1]]);
@@ -421,4 +435,35 @@ fn alloc_query_port() -> u16 {
     let p = *ctr;
     *ctr = if p >= 41023 { 40000 } else { p + 1 };
     p
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn query_header_has_exactly_twelve_bytes() {
+        let query = build_query(0x1234, "example.com", QTYPE_A);
+        assert_eq!(&query[..12], &[0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&query[12..], b"\x07example\x03com\0\0\x01\0\x01");
+    }
+    #[test]
+    fn parses_answer_and_rejects_truncated_names() {
+        let mut reply = build_query(7, "example.com", QTYPE_A);
+        reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+        assert!(matches!(
+            parse_response(&reply, QTYPE_A),
+            ParseResult::Answer(PartialEntry {
+                ipv4: Some(0xc0000201),
+                ..
+            })
+        ));
+        assert_eq!(skip_name(&[0xc0], 0), None);
+        assert_eq!(skip_name(&[0x40, 0], 0), None);
+        assert!(matches!(
+            parse_response(&reply[..reply.len() - 1], QTYPE_A),
+            ParseResult::Fail
+        ));
+    }
 }

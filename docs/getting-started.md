@@ -1,6 +1,6 @@
 # Getting started
 
-Use `cargo xtask` from the repository root for the supported build and run commands. At the audited revision `08a14f6`, slim-profile checks work independently of the full graph, while the default full x86_64 check fails in existing source.
+Use `cargo xtask` from the repository root. The [full x86_64 UEFI build](x86_64-full-build.md) compiles and links in debug and release; the minimal and diagnostic profiles remain separate configurations.
 
 ## Tooling
 
@@ -26,7 +26,7 @@ sudo apt-get install -y build-essential clang llvm lld ripgrep cpio \
 
 ## First compile check
 
-Start with an explicitly scoped minimal build rather than expecting the default full graph to compile. This checks Rust compilation, not firmware launch or a running userspace process.
+To check the smaller firmware handoff path alone, use the explicit minimal feature. To build the complete x86_64 kernel instead, use the commands in [Work on the full kernel](#work-on-the-full-kernel).
 
 ```bash
 cargo xtask check --arch x86_64 --features boot_minimal
@@ -63,18 +63,19 @@ cargo xtask run --arch x86_64 --features userspace_boot --initrd
 
 ## Work on the full kernel
 
-The commands below select the full graph and its real userspace-execution contract. They are reproduction commands for ongoing integration work, not a promise of a passing build at this revision.
+The following commands select the real full graph and produce `rustos.efi` in the matching target profile directory. They do not launch firmware or execute userspace.
 
 ```bash
 cargo xtask check --arch x86_64
-cargo xtask smoke --arch x86_64
+cargo xtask build --arch x86_64
+cargo xtask build --arch x86_64 --profile release
 ```
 
-Do not add `boot_minimal` to a failing full command and report the result as a fix. Read [current blockers](source-audit.md), [build options](build-reference.md), and [the smoke protocol](userspace-smoke.md) before changing a gate.
+The runtime command is `cargo xtask smoke --arch x86_64`. It has a separate [smoke protocol](userspace-smoke.md) that was not exercised by these builds.
 
 ## Fast host checks
 
-These tests avoid the full kernel's compilation blockers and exercise specific production units or parsers. Their scope and observed results are recorded in [coverage](code_coverage.md) and [the audit](source-audit.md).
+These tests exercise specific production units or parsers without requiring a running guest. The [latest x86_64 verification](x86_64-full-build.md) distinguishes host results from the earlier [audit](source-audit.md).
 
 ```bash
 cargo xtask test

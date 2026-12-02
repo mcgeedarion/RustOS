@@ -13,6 +13,8 @@ compile_error!("smoke assertion regressions require an x86_64 host test target")
 
 use core::ffi::c_int;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::CStr;
 
 #[path = "../src/checks.rs"]
 mod checks;
@@ -22,12 +24,27 @@ const O_RDWR: usize = 0x2;
 const O_CREAT: usize = 0x40;
 const O_TRUNC: usize = 0x200;
 const FILE_DATA: &[u8] = b"rustos-write-test";
-const RENAMED_PATH: &[u8] = b"/tmp/rustos-smoke-write-renamed\0";
-const PIPE_DATA: &[u8] = b"rustos-pipe-roundtrip";
+const FILE_PATH: &[u8] = b"/tmp/rustos-smoke-write-test";
+const RENAMED_PATH: &[u8] = b"/tmp/rustos-smoke-write-renamed";
+
+#[derive(Clone, Copy)]
+enum Handle {
+    Null,
+    File { offset: usize, writable: bool },
+    PipeRead,
+    PipeWrite,
+}
 
 struct Mock {
     forks: [isize; 2],
-    opens: [isize; 4],
+    null_opens: [isize; 2],
+    null_calls: usize,
+    handles: BTreeMap<usize, Handle>,
+    file_name: Option<Vec<u8>>,
+    file_data: Vec<u8>,
+    pipe_data: Vec<u8>,
+    corrupt_file_read: bool,
+    corrupt_pipe_read: bool,
     closes: [isize; 6],
     read: isize,
     write: isize,
@@ -52,7 +69,14 @@ impl Default for Mock {
     fn default() -> Self {
         Self {
             forks: [100, 101],
-            opens: [3, 4, 5, 6],
+            null_opens: [3, 4],
+            null_calls: 0,
+            handles: BTreeMap::new(),
+            file_name: None,
+            file_data: Vec::new(),
+            pipe_data: Vec::new(),
+            corrupt_file_read: false,
+            corrupt_pipe_read: false,
             closes: [0; 6],
             read: 0,
             write: 13,
@@ -99,69 +123,177 @@ fn test_errno_checks() -> bool {
 
 fn write_str(_fd: usize, _message: &str) {}
 
-unsafe fn sys_write(_fd: usize, _buf: *const u8, count: usize) -> isize {
+unsafe fn sys_write(fd: usize, buf: *const u8, count: usize) -> isize {
     MOCK.with(|state| {
-        let result = state.borrow().write;
-        if result < 0 { result } else { count as isize }
+        let mut state = state.borrow_mut();
+        if state.write < 0 {
+            return state.write;
+        }
+        if fd == 1 {
+            return count as isize;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf, count) };
+        match state.handles.get(&fd).copied() {
+            Some(Handle::File {
+                offset,
+                writable: true,
+            }) => {
+                let end = offset + count;
+                let size = state.file_data.len().max(end);
+                state.file_data.resize(size, 0);
+                state.file_data[offset..end].copy_from_slice(bytes);
+                state.handles.insert(
+                    fd,
+                    Handle::File {
+                        offset: end,
+                        writable: true,
+                    },
+                );
+            },
+            Some(Handle::PipeWrite) => state.pipe_data.extend_from_slice(bytes),
+            _ => return -9,
+        }
+        count as isize
     })
 }
 
-unsafe fn sys_open(_path: *const u8, _flags: usize, _mode: usize) -> isize {
+unsafe fn sys_open(path: *const u8, flags: usize, mode: usize) -> isize {
+    let path = unsafe { CStr::from_ptr(path.cast()) }.to_bytes();
     MOCK.with(|state| {
         let mut state = state.borrow_mut();
-        let result = state.opens[state.open_calls];
         state.open_calls += 1;
-        result
+        let (fd, handle) = if path == b"/dev/null" && flags == O_RDONLY {
+            let result = state
+                .null_opens
+                .get(state.null_calls)
+                .copied()
+                .unwrap_or(-24);
+            state.null_calls += 1;
+            if result < 0 {
+                return result;
+            }
+            (result as usize, Handle::Null)
+        } else if path == FILE_PATH && flags == (O_CREAT | O_RDWR | O_TRUNC) && mode == 0o600 {
+            state.file_name = Some(path.to_vec());
+            state.file_data.clear();
+            (
+                5,
+                Handle::File {
+                    offset: 0,
+                    writable: true,
+                },
+            )
+        } else if flags == O_RDONLY && state.file_name.as_deref() == Some(path) {
+            (
+                6,
+                Handle::File {
+                    offset: 0,
+                    writable: false,
+                },
+            )
+        } else {
+            return -2;
+        };
+        state.handles.insert(fd, handle);
+        fd as isize
     })
 }
 
-unsafe fn sys_close(_fd: usize) -> isize {
+unsafe fn sys_close(fd: usize) -> isize {
     MOCK.with(|state| {
         let mut state = state.borrow_mut();
-        let result = state.closes[state.close_calls];
+        let result = state.closes.get(state.close_calls).copied().unwrap_or(-9);
         state.close_calls += 1;
+        if result == 0 && state.handles.remove(&fd).is_none() {
+            return -9;
+        }
         result
     })
 }
 
-unsafe fn sys_lseek(_fd: usize, _offset: isize, _whence: usize) -> isize {
-    0
+unsafe fn sys_lseek(fd: usize, offset: isize, whence: usize) -> isize {
+    MOCK.with(|state| {
+        let mut state = state.borrow_mut();
+        if whence != 0 || offset < 0 {
+            return -22;
+        }
+        let Some(Handle::File { offset: cursor, .. }) = state.handles.get_mut(&fd) else {
+            return -9;
+        };
+        *cursor = offset as usize;
+        offset
+    })
 }
 
 unsafe fn sys_read(fd: usize, buf: *mut u8, count: usize) -> isize {
     MOCK.with(|state| {
         let mut state = state.borrow_mut();
         state.read_calls += 1;
-        match fd {
-            4 => state.read, // /dev/null EOF/error injection
-            6 => {
-                let n = FILE_DATA.len().min(count);
-                unsafe { core::ptr::copy_nonoverlapping(FILE_DATA.as_ptr(), buf, n) };
+        match state.handles.get(&fd).copied() {
+            Some(Handle::Null) => state.read,
+            Some(Handle::File { offset, writable }) => {
+                let n = state.file_data.len().saturating_sub(offset).min(count);
+                if n != 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(state.file_data[offset..].as_ptr(), buf, n)
+                    };
+                    if state.corrupt_file_read {
+                        unsafe { *buf ^= 1 };
+                    }
+                }
+                state.handles.insert(
+                    fd,
+                    Handle::File {
+                        offset: offset + n,
+                        writable,
+                    },
+                );
                 n as isize
-            }
-            8 => {
-                let n = PIPE_DATA.len().min(count);
-                unsafe { core::ptr::copy_nonoverlapping(PIPE_DATA.as_ptr(), buf, n) };
+            },
+            Some(Handle::PipeRead) => {
+                let n = state.pipe_data.len().min(count);
+                unsafe { core::ptr::copy_nonoverlapping(state.pipe_data.as_ptr(), buf, n) };
+                state.pipe_data.drain(..n);
+                if n > 0 && state.corrupt_pipe_read {
+                    unsafe { *buf ^= 1 };
+                }
                 n as isize
-            }
-            _ => state.read,
+            },
+            _ => -9,
         }
     })
 }
 
-unsafe fn sys_rename(_old_path: *const u8, _new_path: *const u8) -> isize {
+unsafe fn sys_rename(old: *const u8, new: *const u8) -> isize {
+    let old = unsafe { CStr::from_ptr(old.cast()) }.to_bytes();
+    let new = unsafe { CStr::from_ptr(new.cast()) }.to_bytes();
     MOCK.with(|state| {
         let mut state = state.borrow_mut();
         state.rename_calls += 1;
-        state.rename_result
+        if state.rename_result != 0 {
+            return state.rename_result;
+        }
+        if state.file_name.as_deref() != Some(old) || new != RENAMED_PATH {
+            return -2;
+        }
+        state.file_name = Some(new.to_vec());
+        0
     })
 }
 
-unsafe fn sys_unlink(_path: *const u8) -> isize {
+unsafe fn sys_unlink(path: *const u8) -> isize {
+    let path = unsafe { CStr::from_ptr(path.cast()) }.to_bytes();
     MOCK.with(|state| {
         let mut state = state.borrow_mut();
         state.unlink_calls += 1;
-        state.unlink_result
+        if state.unlink_result != 0 {
+            return state.unlink_result;
+        }
+        if state.file_name.as_deref() != Some(path) {
+            return -2;
+        }
+        state.file_name = None;
+        0
     })
 }
 
@@ -170,6 +302,8 @@ unsafe fn sys_pipe2(pipefd: *mut c_int, _flags: usize) -> isize {
         let mut state = state.borrow_mut();
         state.pipe_calls += 1;
         if state.pipe_result == 0 {
+            state.handles.insert(8, Handle::PipeRead);
+            state.handles.insert(9, Handle::PipeWrite);
             // SAFETY: run_tests passes a live pointer to two c_int slots.
             unsafe {
                 *pipefd = 8;
@@ -210,12 +344,16 @@ fn successful_run_checks_both_children_and_eof() {
     assert!(state.failures.is_empty());
     assert_eq!(state.fork_calls, 2);
     assert_eq!(state.waited_pids, [100, 101]);
-    assert_eq!(state.open_calls, 4);
+    assert_eq!(state.open_calls, 6);
     assert_eq!(state.close_calls, 6);
-    assert_eq!(state.read_calls, 3);
+    assert_eq!(state.read_calls, 4);
     assert_eq!(state.pipe_calls, 1);
     assert_eq!(state.rename_calls, 1);
     assert_eq!(state.unlink_calls, 1);
+    assert!(state.file_name.is_none());
+    assert!(state.handles.is_empty());
+    assert_eq!(state.file_data, FILE_DATA);
+    assert!(state.pipe_data.is_empty());
 }
 
 #[test]
@@ -252,12 +390,12 @@ fn both_fork_failures_cannot_produce_success() {
 fn either_open_failure_fails_the_run() {
     for index in 0..2 {
         let mut mock = Mock::default();
-        mock.opens[index] = -24;
+        mock.null_opens[index] = -24;
         let (passed, state) = run_with(mock);
         assert!(!passed, "open {index} failure passed");
-        assert_eq!(state.open_calls, 4);
+        assert_eq!(state.open_calls, 6);
         assert_eq!(state.close_calls, 5);
-        assert_eq!(state.read_calls, if index == 0 { 3 } else { 2 });
+        assert_eq!(state.read_calls, if index == 0 { 4 } else { 3 });
     }
 }
 
@@ -315,7 +453,11 @@ fn unlink_failure_cannot_pass() {
         ..Mock::default()
     });
     assert!(!passed);
-    assert_eq!(state.failures, ["unlink smoke file"]);
+    assert_eq!(
+        state.failures,
+        ["unlink smoke file", "open after unlink returns ENOENT"]
+    );
+    assert_eq!(state.file_name.as_deref(), Some(RENAMED_PATH));
     assert_eq!(state.unlink_calls, 1);
 }
 
@@ -351,4 +493,25 @@ fn existing_write_and_errno_failures_are_preserved() {
     ] {
         assert!(!run_with(mock).0);
     }
+}
+
+#[test]
+fn corrupt_file_or_pipe_data_fails_content_assertions() {
+    let (passed, state) = run_with(Mock {
+        corrupt_file_read: true,
+        ..Mock::default()
+    });
+    assert!(!passed);
+    assert_eq!(
+        state.failures,
+        ["read back smoke file contents", "read renamed smoke file"]
+    );
+    assert_eq!(state.file_data, FILE_DATA);
+    let (passed, state) = run_with(Mock {
+        corrupt_pipe_read: true,
+        ..Mock::default()
+    });
+    assert!(!passed);
+    assert_eq!(state.failures, ["pipe read matches write"]);
+    assert!(state.pipe_data.is_empty());
 }
