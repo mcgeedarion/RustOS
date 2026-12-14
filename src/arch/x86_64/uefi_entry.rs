@@ -520,11 +520,18 @@ unsafe fn load_initrd_via_loadfile2(bs: &EfiBootServices) -> Option<BootRange> {
     if status != EFI_SUCCESS || lf2_iface.is_null() {
         return None;
     }
-    let lf2 = &*(lf2_iface as *mut EfiLoadFile2Protocol);
+    let lf2_ptr = lf2_iface as *mut EfiLoadFile2Protocol;
+    if lf2_ptr.is_null() {
+        return None;
+    }
+    let load_file = (*lf2_ptr).load_file;
+    if (load_file as *const ()).is_null() {
+        return None;
+    }
 
     let mut initrd_size: usize = 0;
-    let status = (lf2.load_file)(
-        lf2_iface as *mut EfiLoadFile2Protocol,
+    let status = (load_file)(
+        lf2_ptr,
         core::ptr::null_mut(),
         0,
         &mut initrd_size,
@@ -540,8 +547,8 @@ unsafe fn load_initrd_via_loadfile2(bs: &EfiBootServices) -> Option<BootRange> {
         return None;
     }
 
-    let status = (lf2.load_file)(
-        lf2_iface as *mut EfiLoadFile2Protocol,
+    let status = (load_file)(
+        lf2_ptr,
         core::ptr::null_mut(),
         0,
         &mut initrd_size,
