@@ -32,6 +32,7 @@ use super::mem_layout::page as P;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
+pub const PTE_PS: u64 = 1 << 7; // 2 MiB (PD) / 1 GiB (PDPT) huge page
 pub const PTE_COW: u64 = 1 << 9; // software-defined CoW marker
 pub const PTE_NX: u64 = 1 << 63; // No-Execute (IA32_EFER.NXE must be set)
 
@@ -41,9 +42,27 @@ const WRITABLE: u64 = PTE_WRITABLE;
 const USER: u64 = PTE_USER;
 const COW_BIT: u64 = PTE_COW;
 
+const HUGE_2M: usize = 2 * 1024 * 1024;
+const HUGE_1G: usize = 1024 * 1024 * 1024;
+const HUGE_2M_MASK: u64 = 0x000F_FFFF_FFE0_0000;
+const HUGE_1G_MASK: u64 = 0x000F_FFFF_C000_0000;
+
 /// PTE physical address mask — bits [51:12].
 /// Canonical single definition lives in `mem_layout::page::PTE_ADDR_MASK`.
 const ADDR_MASK: u64 = P::PTE_ADDR_MASK;
+
+static KERNEL_CR3: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static DIRECT_MAP_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn table_virt(table_pa: usize) -> usize {
+    if DIRECT_MAP_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        super::mem_layout::higher_half::phys_to_virt(table_pa as u64)
+    } else {
+        table_pa
+    }
+}
 
 /// Read the current CR3 (physical address of the active PML4).
 #[inline]
@@ -55,17 +74,14 @@ pub fn current_cr3() -> usize {
     cr3 & !(P::SIZE - 1) // mask off PCID / flags in bits 11:0
 }
 
-/// Kernel CR3 — the one in use before any process is loaded.
-/// Lazily captured from CR3 on the first call and cached thereafter.
+/// Kernel CR3 — the writable kernel-owned PML4 installed by
+/// `init_kernel_page_tables()` (or current CR3 if called before init).
 pub fn kernel_cr3() -> usize {
-    static KERNEL_CR3: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    let cached = KERNEL_CR3.load(core::sync::atomic::Ordering::Relaxed);
+    let cached = KERNEL_CR3.load(core::sync::atomic::Ordering::Acquire);
     if cached != 0 {
         return cached;
     }
-    let cr3 = current_cr3();
-    KERNEL_CR3.store(cr3, core::sync::atomic::Ordering::Relaxed);
-    cr3
+    current_cr3()
 }
 
 /// Load a new PML4 into CR3.
@@ -89,6 +105,130 @@ pub fn flush_tlb_local() {
     load_cr3(current_cr3());
 }
 
+/// Compute the upper bound (exclusive) of the physical span to direct-map.
+fn direct_map_end(boot_info: &crate::init::boot_info::BootInfo) -> usize {
+    let mut max_pa: u64 = 4u64 * 1024 * 1024 * 1024; // cover low RAM + LAPIC/IOAPIC/PCI MMIO
+    let map = boot_info.efi_memory_map;
+    if map.ptr != 0 && map.desc_size >= 32 {
+        let mut off = 0usize;
+        while off + map.desc_size <= map.size {
+            let desc = unsafe {
+                core::slice::from_raw_parts((map.ptr + off) as *const u8, map.desc_size)
+            };
+            let phys = u64::from_le_bytes(desc[8..16].try_into().unwrap());
+            let npages = u64::from_le_bytes(desc[24..32].try_into().unwrap());
+            if let Some(bytes) = npages.checked_mul(P::SIZE as u64) {
+                if let Some(end) = phys.checked_add(bytes) {
+                    if end > max_pa {
+                        max_pa = end;
+                    }
+                }
+            }
+            off += map.desc_size;
+        }
+    }
+    if boot_info.framebuffer.base != 0 {
+        if let Some(fb_end) =
+            (boot_info.framebuffer.base as u64).checked_add(boot_info.framebuffer.size as u64)
+        {
+            if fb_end > max_pa {
+                max_pa = fb_end;
+            }
+        }
+    }
+    let gib = HUGE_1G as u64;
+    let rounded = max_pa.saturating_add(gib - 1) & !(gib - 1);
+    rounded.min(crate::mm::pmm::MAX_PA as u64) as usize
+}
+
+/// Map one supervisor-only 2 MiB leaf (`U=0`) into `cr3`.
+unsafe fn map_2m_supervisor(cr3: usize, va: usize, pa: usize) {
+    let pml4_idx = (va >> 39) & 0x1FF;
+    let pdpt_idx = (va >> 30) & 0x1FF;
+    let pd_idx = (va >> 21) & 0x1FF;
+
+    let pml4e = pte_ptr(cr3, pml4_idx);
+    if *pml4e & PRESENT == 0 {
+        let t = alloc_table();
+        *pml4e = t as u64 | PRESENT | WRITABLE;
+    }
+    let pdpt = (*pml4e & ADDR_MASK) as usize;
+
+    let pdpte = pte_ptr(pdpt, pdpt_idx);
+    if *pdpte & PRESENT == 0 {
+        let t = alloc_table();
+        *pdpte = t as u64 | PRESENT | WRITABLE;
+    }
+    let pd = (*pdpte & ADDR_MASK) as usize;
+
+    let pde = pte_ptr(pd, pd_idx);
+    *pde = (pa as u64 & HUGE_2M_MASK) | PRESENT | WRITABLE | PTE_PS;
+}
+
+/// Map `[start_pa, end_pa)` rounded to 2 MiB boundaries into `user_cr3` as
+/// supervisor-only identity entries so the UEFI-loaded kernel image stays
+/// mapped across `mov cr3, user_cr3`.
+pub fn map_kernel_image_into(user_cr3: usize, start_pa: usize, end_pa: usize) {
+    if user_cr3 == 0 || start_pa >= end_pa {
+        return;
+    }
+    let aligned_start = start_pa & !(HUGE_2M - 1);
+    let aligned_end = end_pa
+        .checked_add(HUGE_2M - 1)
+        .map_or(usize::MAX & !(HUGE_2M - 1), |v| v & !(HUGE_2M - 1));
+    let mut pa = aligned_start;
+    while pa < aligned_end {
+        unsafe {
+            map_2m_supervisor(user_cr3, pa, pa);
+        }
+        pa += HUGE_2M;
+    }
+}
+
+/// Replace UEFI's read-only page tables with a writable kernel-owned PML4
+/// containing both an identity map (`VA == PA`) and a higher-half direct map
+/// (`VA == PHYS_OFFSET + PA`) over all physical RAM and low MMIO.
+pub fn init_kernel_page_tables(boot_info: &crate::init::boot_info::BootInfo) {
+    if DIRECT_MAP_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+
+    // Ensure IA32_EFER.NXE (bit 11) is enabled when supported by the CPU so
+    // PTE_NX mappings never trigger reserved-bit #PF faults.
+    unsafe {
+        let ext = core::arch::x86_64::__cpuid(0x8000_0001);
+        if ext.edx & (1 << 20) != 0 {
+            let efer = super::cpu::rdmsr(super::cpu::MSR_EFER);
+            if efer & (1 << 11) == 0 {
+                super::cpu::wrmsr(super::cpu::MSR_EFER, efer | (1 << 11));
+            }
+        }
+    }
+
+    let mapped_end = direct_map_end(boot_info);
+    let new_pml4 = alloc_table();
+    let phys_offset = super::mem_layout::higher_half::PHYS_OFFSET;
+
+    let mut pa = 0usize;
+    while pa < mapped_end {
+        unsafe {
+            map_2m_supervisor(new_pml4, pa, pa);
+            map_2m_supervisor(new_pml4, phys_offset + pa, pa);
+        }
+        pa += HUGE_2M;
+    }
+
+    load_cr3(new_pml4);
+    KERNEL_CR3.store(new_pml4, core::sync::atomic::Ordering::Release);
+    DIRECT_MAP_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+
+    crate::serial_println!(
+        "paging: kernel PML4={:#x} direct-map=0..{:#x} (2 MiB pages)",
+        new_pml4,
+        mapped_end
+    );
+}
+
 /// Find an existing 4 KiB leaf, rejecting huge pages instead of interpreting
 /// their mapped frame as an intermediate page table.
 unsafe fn existing_leaf(root: usize, va: usize) -> Option<*mut u64> {
@@ -96,7 +236,7 @@ unsafe fn existing_leaf(root: usize, va: usize) -> Option<*mut u64> {
     let mut table = root;
     for shift in [39, 30, 21] {
         let entry = core::ptr::read_volatile(pte_ptr(table, (va >> shift) & 511));
-        if entry & PRESENT == 0 || entry & (1 << 7) != 0 { return None; }
+        if entry & PRESENT == 0 || entry & PTE_PS != 0 { return None; }
         table = (entry & ADDR_MASK) as usize;
     }
     Some(pte_ptr(table, (va >> 12) & 511))
@@ -130,50 +270,91 @@ pub fn clear_accessed(root: usize, va: usize) {
 fn alloc_table() -> usize {
     let pa = crate::mm::pmm::alloc_page().expect("pmm: out of pages for page table");
     unsafe {
-        core::ptr::write_bytes(pa as *mut u8, 0, P::SIZE);
+        core::ptr::write_bytes(table_virt(pa) as *mut u8, 0, P::SIZE);
     }
     pa
 }
 
-/// Index into a page-table level: `table_pa` + 8-byte entry at `idx`.
+/// Index into a page-table level: `table_virt(table_pa)` + 8-byte entry at `idx`.
 #[inline]
 unsafe fn pte_ptr(table_pa: usize, idx: usize) -> *mut u64 {
-    (table_pa + idx * 8) as *mut u64
+    (table_virt(table_pa) + idx * 8) as *mut u64
+}
+
+/// Split a 2 MiB PD leaf into a 4 KiB PT while preserving existing flags.
+unsafe fn split_2m_leaf(pde: *mut u64, is_user: bool) -> usize {
+    let entry = *pde;
+    let base_pa = entry & HUGE_2M_MASK;
+    let leaf_flags = entry & !HUGE_2M_MASK & !PTE_PS;
+    let pt = alloc_table();
+    for i in 0..P::TABLE_ENTRIES {
+        *pte_ptr(pt, i) = (base_pa + (i * P::SIZE) as u64) | leaf_flags;
+    }
+    let dir_flags = PRESENT | WRITABLE | (entry & USER) | if is_user { USER } else { 0 };
+    *pde = pt as u64 | dir_flags;
+    pt
+}
+
+/// Split a 1 GiB PDPT leaf into 512 × 2 MiB PDEs while preserving existing flags.
+unsafe fn split_1g_leaf(pdpte: *mut u64, is_user: bool) -> usize {
+    let entry = *pdpte;
+    let base_pa = entry & HUGE_1G_MASK;
+    let leaf_flags = (entry & !HUGE_1G_MASK) | PTE_PS;
+    let pd = alloc_table();
+    for i in 0..P::TABLE_ENTRIES {
+        *pte_ptr(pd, i) = (base_pa + (i * HUGE_2M) as u64) | leaf_flags;
+    }
+    let dir_flags = PRESENT | WRITABLE | (entry & USER) | if is_user { USER } else { 0 };
+    *pdpte = pd as u64 | dir_flags;
+    pd
 }
 
 /// Walk the 4-level page table for `va` under `cr3`, creating missing
-/// intermediate tables as needed.  Returns a mutable pointer to the leaf PTE.
-unsafe fn walk_mut(cr3: usize, va: usize) -> *mut u64 {
+/// intermediate tables and splitting huge-page leaves as needed.
+/// Returns a mutable pointer to the 4 KiB leaf PTE.
+unsafe fn walk_mut(cr3: usize, va: usize, is_user: bool) -> *mut u64 {
     let pml4_idx = (va >> 39) & 0x1FF;
     let pdpt_idx = (va >> 30) & 0x1FF;
     let pd_idx = (va >> 21) & 0x1FF;
     let pt_idx = (va >> P::SHIFT) & 0x1FF;
+    let dir_user = if is_user { USER } else { 0 };
 
     let pml4e = pte_ptr(cr3, pml4_idx);
     if *pml4e & PRESENT == 0 {
         let t = alloc_table();
-        *pml4e = t as u64 | PRESENT | WRITABLE | USER;
+        *pml4e = t as u64 | PRESENT | WRITABLE | dir_user;
+    } else if is_user && (*pml4e & USER == 0) {
+        *pml4e |= USER;
     }
     let pdpt = (*pml4e & ADDR_MASK) as usize;
 
     let pdpte = pte_ptr(pdpt, pdpt_idx);
     if *pdpte & PRESENT == 0 {
         let t = alloc_table();
-        *pdpte = t as u64 | PRESENT | WRITABLE | USER;
+        *pdpte = t as u64 | PRESENT | WRITABLE | dir_user;
+    } else if *pdpte & PTE_PS != 0 {
+        let _ = split_1g_leaf(pdpte, is_user);
+    } else if is_user && (*pdpte & USER == 0) {
+        *pdpte |= USER;
     }
     let pd = (*pdpte & ADDR_MASK) as usize;
 
     let pde = pte_ptr(pd, pd_idx);
     if *pde & PRESENT == 0 {
         let t = alloc_table();
-        *pde = t as u64 | PRESENT | WRITABLE | USER;
+        *pde = t as u64 | PRESENT | WRITABLE | dir_user;
+    } else if *pde & PTE_PS != 0 {
+        let _ = split_2m_leaf(pde, is_user);
+    } else if is_user && (*pde & USER == 0) {
+        *pde |= USER;
     }
     let pt = (*pde & ADDR_MASK) as usize;
 
     pte_ptr(pt, pt_idx)
 }
 
-/// Walk read-only; returns `None` if any level is not present.
+/// Walk read-only for a 4 KiB leaf; returns `None` if any level is absent or
+/// terminates in a huge-page leaf.
 unsafe fn walk_ro(cr3: usize, va: usize) -> Option<*mut u64> {
     let pml4_idx = (va >> 39) & 0x1FF;
     let pdpt_idx = (va >> 30) & 0x1FF;
@@ -187,13 +368,13 @@ unsafe fn walk_ro(cr3: usize, va: usize) -> Option<*mut u64> {
     let pdpt = (*pml4e & ADDR_MASK) as usize;
 
     let pdpte = pte_ptr(pdpt, pdpt_idx);
-    if *pdpte & PRESENT == 0 {
+    if *pdpte & PRESENT == 0 || *pdpte & PTE_PS != 0 {
         return None;
     }
     let pd = (*pdpte & ADDR_MASK) as usize;
 
     let pde = pte_ptr(pd, pd_idx);
-    if *pde & PRESENT == 0 {
+    if *pde & PRESENT == 0 || *pde & PTE_PS != 0 {
         return None;
     }
     let pt = (*pde & ADDR_MASK) as usize;
@@ -202,11 +383,20 @@ unsafe fn walk_ro(cr3: usize, va: usize) -> Option<*mut u64> {
 }
 
 /// Map `va` → `pa` under `cr3` with the given PTE `flags`.
-/// Creates any missing intermediate tables.
+/// Creates any missing intermediate tables and splits huge-page leaves if
+/// needed. Passing flags without `PTE_PRESENT` installs a non-present leaf.
 pub fn map_page(cr3: usize, va: usize, pa: usize, flags: u64) {
     unsafe {
-        let pte = walk_mut(cr3, va);
-        *pte = (pa as u64 & ADDR_MASK) | (flags & !ADDR_MASK) | PRESENT;
+        let is_user = (flags & USER) != 0;
+        let pte = walk_mut(cr3, va, is_user);
+        if flags & PRESENT != 0 {
+            *pte = (pa as u64 & ADDR_MASK) | (flags & !ADDR_MASK) | PRESENT;
+        } else {
+            *pte = 0;
+        }
+        if cr3 == current_cr3() {
+            invlpg(va);
+        }
     }
 }
 
@@ -229,11 +419,40 @@ pub fn unmap_page(va: usize) -> Option<usize> {
 /// Return the physical address mapped at `va` in `cr3`, or `None`.
 pub fn virt_to_phys(cr3: usize, va: usize) -> Option<usize> {
     unsafe {
-        let pte = walk_ro(cr3, va)?;
-        if *pte & PRESENT == 0 {
+        let pml4_idx = (va >> 39) & 0x1FF;
+        let pdpt_idx = (va >> 30) & 0x1FF;
+        let pd_idx = (va >> 21) & 0x1FF;
+        let pt_idx = (va >> P::SHIFT) & 0x1FF;
+
+        let pml4e = *pte_ptr(cr3, pml4_idx);
+        if pml4e & PRESENT == 0 {
             return None;
         }
-        Some(((*pte & ADDR_MASK) as usize) + (va & (P::SIZE - 1)))
+        let pdpt = (pml4e & ADDR_MASK) as usize;
+
+        let pdpte = *pte_ptr(pdpt, pdpt_idx);
+        if pdpte & PRESENT == 0 {
+            return None;
+        }
+        if pdpte & PTE_PS != 0 {
+            return Some(((pdpte & HUGE_1G_MASK) as usize) + (va & (HUGE_1G - 1)));
+        }
+        let pd = (pdpte & ADDR_MASK) as usize;
+
+        let pde = *pte_ptr(pd, pd_idx);
+        if pde & PRESENT == 0 {
+            return None;
+        }
+        if pde & PTE_PS != 0 {
+            return Some(((pde & HUGE_2M_MASK) as usize) + (va & (HUGE_2M - 1)));
+        }
+        let pt = (pde & ADDR_MASK) as usize;
+
+        let pte = *pte_ptr(pt, pt_idx);
+        if pte & PRESENT == 0 {
+            return None;
+        }
+        Some(((pte & ADDR_MASK) as usize) + (va & (P::SIZE - 1)))
     }
 }
 

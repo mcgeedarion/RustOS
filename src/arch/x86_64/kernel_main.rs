@@ -59,6 +59,7 @@ pub fn init(boot_info: &'static BootInfo) -> ! {
     let vga_active = !gop_active && crate::drivers::vga::is_initialised();
 
     crate::allocator::heap_init();
+    crate::arch::x86_64::paging::init_kernel_page_tables(boot_info);
 
     gdt_init();
     idt_init();

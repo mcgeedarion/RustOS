@@ -271,7 +271,7 @@ unsafe fn buddy_remove(node: u8, pa: usize, order: usize) -> bool {
     }
 }
 #[cfg(all(not(pmm_host_test), not(target_os = "uefi")))]
-fn kernel_phys_range() -> (usize, usize) {
+pub(crate) fn kernel_phys_range() -> (usize, usize) {
     extern "C" {
         static _kernel_start: u8;
         static _end: u8;
@@ -286,7 +286,7 @@ fn kernel_phys_range() -> (usize, usize) {
     }
 }
 #[cfg(all(not(pmm_host_test), target_os = "uefi"))]
-fn kernel_phys_range() -> (usize, usize) {
+pub(crate) fn kernel_phys_range() -> (usize, usize) {
     // COFF's image-base symbol is relocated by the UEFI loader. ELF linker
     // script symbols do not exist for this target, and a dummy range would let
     // the allocator hand out the kernel's own code/data/BSS pages.

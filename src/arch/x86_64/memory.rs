@@ -21,7 +21,7 @@ fn discover_uefi() -> Regions {
     let mut regions = Regions::new();
     let buf = unsafe { &UEFI_MMAP_BUF[..UEFI_MMAP_SIZE] };
     let dsz = unsafe { UEFI_DESC_SIZE };
-    if dsz == 0 {
+    if dsz < 32 {
         return regions;
     }
     let mut off = 0usize;

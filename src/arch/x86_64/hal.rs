@@ -101,7 +101,10 @@ impl Paging for ArchImpl {
     fn clear_accessed(root: usize, va: usize) { super::paging::clear_accessed(root, va) }
     fn map_page(cr3: usize, va: usize, pa: usize, flags: PageFlags) -> bool {
         // Translate HAL flags → native x86 PTE flags.
-        let mut pte_flags: u64 = x86_paging::PTE_PRESENT;
+        let mut pte_flags: u64 = 0;
+        if flags.contains(PageFlags::PRESENT) {
+            pte_flags |= x86_paging::PTE_PRESENT;
+        }
         if flags.contains(PageFlags::WRITE) {
             pte_flags |= x86_paging::PTE_WRITABLE;
         }
@@ -150,18 +153,23 @@ impl Paging for ArchImpl {
         Some(x86_paging::clone_pml4_cow(src_cr3))
     }
     fn new_user_address_space() -> Option<usize> {
-        use crate::mm::pmm::alloc_page;
+        use crate::mm::pmm::{alloc_page, kernel_phys_range};
         let cr3 = alloc_page()?;
+        let cr3_va = crate::mm::phys::phys_to_virt(cr3);
         unsafe {
-            core::ptr::write_bytes(cr3 as *mut u8, 0, 4096);
+            core::ptr::write_bytes(cr3_va as *mut u8, 0, 4096);
         }
         // Copy kernel PML4 entries (high half: indices 256-511).
-        let kc3 = x86_paging::kernel_cr3();
+        let kc3_va = crate::mm::phys::phys_to_virt(x86_paging::kernel_cr3());
         unsafe {
-            let src = (kc3 + 256 * 8) as *const u64;
-            let dst = (cr3 + 256 * 8) as *mut u64;
+            let src = (kc3_va + 256 * 8) as *const u64;
+            let dst = (cr3_va + 256 * 8) as *mut u64;
             core::ptr::copy_nonoverlapping(src, dst, 256);
         }
+        // Keep the identity-mapped UEFI kernel image accessible to ring 0 across
+        // CR3 switches using private supervisor-only (U=0) intermediate tables.
+        let (kstart, kend) = kernel_phys_range();
+        x86_paging::map_kernel_image_into(cr3, kstart, kend);
         Some(cr3)
     }
     fn free_page_table(root: usize) {

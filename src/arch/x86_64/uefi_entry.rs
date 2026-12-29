@@ -469,12 +469,26 @@ unsafe extern "efiapi" fn uefi_start(
 
     // Commit the BootInfo after ExitBootServices so the final EFI_MAP_SIZE /
     // EFI_DESC_SIZE values (possibly updated by the retry path) are captured.
+    let final_map_ptr = EFI_MAP_PTR.load(Ordering::Acquire);
+    let final_map_size = EFI_MAP_SIZE.load(Ordering::Acquire);
+    let final_desc_size = EFI_DESC_SIZE.load(Ordering::Acquire);
+    if final_map_ptr != 0 && final_desc_size >= 32 {
+        let max_bytes = crate::mm::memmap::UEFI_MMAP_MAX;
+        let whole_count = final_map_size.min(max_bytes) / final_desc_size;
+        let copy_len = whole_count * final_desc_size;
+        if copy_len > 0 {
+            core::ptr::copy_nonoverlapping(
+                final_map_ptr as *const u8,
+                crate::mm::memmap::UEFI_MMAP_BUF.as_mut_ptr(),
+                copy_len,
+            );
+            crate::mm::memmap::UEFI_MMAP_SIZE = copy_len;
+            crate::mm::memmap::UEFI_DESC_SIZE = final_desc_size;
+            crate::mm::memmap::BOOT_SOURCE = crate::mm::memmap::BootSource::Uefi;
+        }
+    }
     let final_boot_info = BootInfo {
-        efi_memory_map: EfiMemoryMapInfo::new(
-            EFI_MAP_PTR.load(Ordering::Acquire),
-            EFI_MAP_SIZE.load(Ordering::Acquire),
-            EFI_DESC_SIZE.load(Ordering::Acquire),
-        ),
+        efi_memory_map: EfiMemoryMapInfo::new(final_map_ptr, final_map_size, final_desc_size),
         ..boot_info
     };
     BOOT_INFO.call_once(|| final_boot_info);
