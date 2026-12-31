@@ -29,7 +29,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{exit, Command},
     thread,
@@ -1731,15 +1730,13 @@ fn pack_cpio_newc(root: &Path, out: &Path) -> Result<()> {
 
     let mut archive = Vec::new();
     for rel in entries {
-        let path = root.join(&rel);
-        let meta = fs::metadata(&path).with_context(|| format!("metadata {}", path.display()))?;
-        let name = rel.to_string_lossy().replace('\\', "/");
-        let mode = meta.permissions().mode();
-        if meta.is_dir() {
-            write_cpio_entry(&mut archive, &name, mode | 0o040000, &[])?;
-        } else if meta.is_file() {
-            let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            write_cpio_entry(&mut archive, &name, mode | 0o100000, &data)?;
+if meta.is_dir() {
+    write_cpio_entry(&mut archive, &name, 0o040755, &[])?;
+} else if meta.is_file() {
+    let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let mode = if name == "init" { 0o100755 } else { 0o100644 };
+    write_cpio_entry(&mut archive, &name, mode, &data)?;
+}
         }
     }
     write_cpio_entry(&mut archive, "TRAILER!!!", 0, &[])?;
