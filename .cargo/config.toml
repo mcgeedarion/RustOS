@@ -1,5 +1,5 @@
 [alias]
-xtask = "run -Z build-std=std,panic_abort --target x86_64-unknown-linux-gnu -p xtask --"
+xtask = "run -Z build-std=std,panic_abort --target host-tuple -p xtask --"
 
 # ============================================================
 # Boot target overview
