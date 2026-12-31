@@ -1730,20 +1730,23 @@ fn pack_cpio_newc(root: &Path, out: &Path) -> Result<()> {
 
     let mut archive = Vec::new();
     for rel in entries {
-if meta.is_dir() {
-    write_cpio_entry(&mut archive, &name, 0o040755, &[])?;
-} else if meta.is_file() {
-    let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    let mode = if name == "init" { 0o100755 } else { 0o100644 };
-    write_cpio_entry(&mut archive, &name, mode, &data)?;
-}
+        let path = root.join(&rel);
+        let meta = fs::metadata(&path).with_context(|| format!("metadata {}", path.display()))?;
+        let name = rel.to_string_lossy().replace('\\', "/");
+
+        if meta.is_dir() {
+            write_cpio_entry(&mut archive, &name, 0o040755, &[])?;
+        } else if meta.is_file() {
+            let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            let mode = if name == "init" { 0o100755 } else { 0o100644 };
+            write_cpio_entry(&mut archive, &name, mode, &data)?;
         }
     }
+
     write_cpio_entry(&mut archive, "TRAILER!!!", 0, &[])?;
     fs::write(out, archive).with_context(|| format!("write {}", out.display()))?;
     Ok(())
 }
-
 fn collect_initramfs_entries(root: &Path, dir: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
         let entry = entry.with_context(|| format!("read dir entry {}", dir.display()))?;
